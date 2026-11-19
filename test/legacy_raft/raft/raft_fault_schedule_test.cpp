@@ -33,7 +33,7 @@ namespace {
 
 // Scenario inspiration: MIT 6.5840 Raft Lab 3A-3D (not a port of the Go tester).
 // https://pdos.csail.mit.edu/6.824/labs/lab-raft1.html
-// BusTub currently has exactly three voters and one unresolved proposal per leader.
+// BusTub currently has exactly three voters. Proposals may overlap before commit.
 class ScheduledRaftTransport : public RaftTransport {
  public:
   explicit ScheduledRaftTransport(std::function<void(RaftEnvelope)> send) : send_(std::move(send)) {}
@@ -532,6 +532,44 @@ TEST_P(RaftSeededFaultTest, AgreementWithDroppedDuplicatedAndReorderedRpc) {
   EXPECT_GT(cluster.Dropped(), 0);
   EXPECT_GT(cluster.Duplicated(), 0);
   EXPECT_GT(cluster.Reordered(), 0);
+}
+
+TEST_P(RaftSeededFaultTest, ConflictingProposalPipelinesHealWithoutResurrectingOldTail) {
+  FaultScheduleCluster cluster(GetParam());
+  const auto old = cluster.WaitLeader();
+  const auto committed = cluster.Submit(old, "confirmed", "must-survive");
+  cluster.Isolate(old);
+  // No transport pumping between submissions: all 40 entries are durable but
+  // uncommitted. This exercises the supported multi-proposal admission path.
+  for (size_t i = 0; i < 40; ++i) {
+    cluster.Propose(old, "minority-" + std::to_string(i), "must-not-appear");
+  }
+  EXPECT_EQ(cluster.Node(old).CommitIndex(), committed);
+  const auto majority = PeersExcept(old);
+  const auto leader = cluster.WaitLeader(majority);
+  uint64_t last = 0;
+  for (size_t i = 0; i < 24; ++i) {
+    last = cluster.Propose(leader, "majority-" + std::to_string(i), "value-" + std::to_string(i));
+  }
+  cluster.WaitApplied(last, majority);
+  cluster.SetUnreliable(true);
+  cluster.Heal();
+  cluster.WaitApplied(last, {1, 2, 3});
+  cluster.Crash(old);
+  cluster.Restart(old);
+  cluster.WaitApplied(last, {1, 2, 3});
+  for (auto id : FaultScheduleCluster::IDS) {
+    EXPECT_EQ(cluster.Machine(id).Get("confirmed"), "must-survive");
+    EXPECT_EQ(cluster.Node(id).LastLogIndex(), last);
+    for (size_t i = 0; i < 40; ++i) {
+      EXPECT_FALSE(cluster.Machine(id).Get("minority-" + std::to_string(i))) << "node=" << id << " key=" << i;
+    }
+    for (size_t i = 0; i < 24; ++i) {
+      EXPECT_EQ(cluster.Machine(id).Get("majority-" + std::to_string(i)), "value-" + std::to_string(i));
+    }
+  }
+  cluster.SetUnreliable(false);
+  cluster.Submit(cluster.WaitLeader(), "after-heal", "still-progressing");
 }
 
 TEST_P(RaftSeededFaultTest, CrashAndPartitionChurnPreservesAcknowledgedCommands) {

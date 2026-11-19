@@ -14,11 +14,97 @@
 #include <string>
 #include <vector>
 
+#include "../../../src/raft/snapshot_tasks.h"
 #include "common/byte_codec.h"
 #include "gtest/gtest.h"
 #include "raft/snapshot_store.h"
 
 namespace bustub {
+
+TEST(SnapshotStoreTest, CompressedBlocksRejectDamageAndRetainBudgetUntilConsumerReleases) {
+  InstallSnapshotRequest raw{
+      3, 1, 20, "compressed-account-pages", 8, 3, 0, 8192, 0, true, std::vector<std::byte>(8192, std::byte{0x5a})};
+  raw.data_[4096] = std::byte{0x91};
+  raw.payload_checksum_ = Crc32c(raw.data_);
+  auto encoded = raw;
+  CompressSnapshotChunk(&encoded, 19);
+  ASSERT_EQ(encoded.encoding_, SnapshotEncoding::Lz4);
+  ASSERT_LT(encoded.data_.size(), raw.data_.size());
+  // Enough ordinary credits for one admitted block, not two; progress is reserved.
+  auto budget = std::make_shared<ResourceBudget>(ResourceBudgetOptions{256 * 1024, 4096, 32 * 1024});
+  SnapshotTasks tasks(budget);
+  auto decoded = tasks.Decode(encoded);
+  ASSERT_TRUE(decoded);
+  tasks.Drain();
+  ASSERT_TRUE(decoded->Ready());
+  auto body = decoded->Take();
+  EXPECT_EQ(body->data_, raw.data_);
+  decoded.reset();
+  EXPECT_FALSE(tasks.Decode(encoded));  // Consumer, not just worker, still owns bytes.
+  body.reset();
+  auto wrong_length = encoded;
+  ++wrong_length.raw_size_;
+  auto failed = tasks.Decode(wrong_length);
+  ASSERT_TRUE(failed);
+  tasks.Drain();
+  EXPECT_THROW(failed->Take(), std::runtime_error);
+  failed.reset();
+  auto truncated = encoded;
+  truncated.data_.resize(1);
+  auto corrupt = tasks.Decode(truncated);
+  ASSERT_TRUE(corrupt);
+  tasks.Drain();
+  EXPECT_THROW(corrupt->Take(), std::runtime_error);
+  corrupt.reset();
+  auto retry = tasks.Decode(encoded);
+  ASSERT_TRUE(retry);  // Both failed completions release their reservations.
+  tasks.Drain();
+  EXPECT_EQ(retry->Take()->data_, raw.data_);
+}
+
+TEST(SnapshotStoreTest, FullOrdinaryQueueLeavesCheckpointSlotAndCloseDrainsAcceptedWork) {
+  std::vector<SnapshotTasks::Future> results;
+  std::shared_ptr<TaskExecutor::Result<bool>> checkpoint;
+  size_t built = 0;
+  {
+    SnapshotTasks tasks(nullptr);
+    for (uint64_t request = 1; request <= 4; ++request) {
+      auto result = tasks.Submit([request] {
+        return InstallSnapshotRequest{2,
+                                      1,
+                                      request,
+                                      "queued-snapshot",
+                                      10,
+                                      2,
+                                      0,
+                                      4096,
+                                      0,
+                                      true,
+                                      std::vector<std::byte>(4096, static_cast<std::byte>(request))};
+      });
+      ASSERT_TRUE(result);
+      results.push_back(std::move(result));
+    }
+    EXPECT_FALSE(tasks.Submit([] {
+      throw std::runtime_error("unaccepted task ran");
+      return InstallSnapshotRequest{};
+    }));
+    auto capture = std::make_shared<SnapshotCapture>();
+    capture->build_ = [&] { ++built; };
+    checkpoint = tasks.Build(capture);
+    ASSERT_TRUE(checkpoint);
+    // No explicit Drain: destruction must join accepted work even with held futures.
+  }
+  EXPECT_EQ(built, 1);
+  ASSERT_TRUE(checkpoint->Ready());
+  EXPECT_TRUE(checkpoint->Take());
+  for (size_t i = 0; i < results.size(); ++i) {
+    ASSERT_TRUE(results[i]->Ready());
+    const auto body = results[i]->Take();
+    EXPECT_EQ(body->request_id_, i + 1);
+    EXPECT_EQ(body->data_, std::vector<std::byte>(4096, static_cast<std::byte>(i + 1)));
+  }
+}
 
 TEST(SnapshotStoreTest, ChunkStagingPublicationAndRecovery) {
   auto storage = std::make_shared<PosixDurableStorage>();

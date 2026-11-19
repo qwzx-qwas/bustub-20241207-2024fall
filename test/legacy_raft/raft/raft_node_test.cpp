@@ -9,15 +9,20 @@
 #include <unistd.h>
 
 #include <array>
+#include <chrono>
+#include <condition_variable>  // NOLINT(build/c++11)
 #include <filesystem>
 #include <iomanip>
 #include <map>
 #include <memory>
+#include <mutex>  // NOLINT(build/c++11)
 #include <optional>
 #include <set>
 #include <sstream>
 #include <string>
+#include <thread>  // NOLINT(build/c++11)
 
+#include "../../../src/raft/snapshot_tasks.h"
 #include "../recovery/power_loss_storage.h"  // NOLINT(build/include_subdir)
 #include "common/byte_codec.h"
 #include "gtest/gtest.h"
@@ -55,7 +60,7 @@ auto MakeFixedElectionTimeoutSource(uint64_t timeout_ms) -> ElectionTimeoutSourc
 
 class ThreeNodeKvCluster {
  public:
-  explicit ThreeNodeKvCluster(std::string_view suffix)
+  explicit ThreeNodeKvCluster(std::string_view suffix, size_t append_batch_entries = 128)
       : root_(std::filesystem::temp_directory_path() /
               ("bustub-raft-cluster-" + std::to_string(getpid()) + "-" + std::string(suffix))),
         storage_(std::make_shared<PosixDurableStorage>()),
@@ -68,9 +73,10 @@ class ThreeNodeKvCluster {
       auto stable = StableStore::Open(raft_directory, storage_);
       auto log = LogStore::Open(raft_directory / "log", storage_, 0);
       auto snapshots = SnapshotStore::Open(raft_directory / "snapshots", storage_);
-      nodes_[offset] = std::make_unique<SynchronousTestNode>(
-          RaftNodeConfig{id, {1, 2, 3}, 100, 300, 50, "test-group", MakeFixedElectionTimeoutSource(100U * id)},
-          transport_, std::move(stable), std::move(log), machines_[offset], std::move(snapshots));
+      RaftNodeConfig config{id, {1, 2, 3}, 100, 300, 50, "test-group", MakeFixedElectionTimeoutSource(100U * id)};
+      config.append_batch_entries_ = append_batch_entries;
+      nodes_[offset] = std::make_unique<SynchronousTestNode>(std::move(config), transport_, std::move(stable),
+                                                             std::move(log), machines_[offset], std::move(snapshots));
     }
     for (size_t offset = 0; offset < nodes_.size(); offset++) {
       const auto id = static_cast<NodeId>(offset) + NodeId{1};
@@ -164,6 +170,10 @@ class FaultInjectedNode {
         RaftNodeConfig{1, {1, 2, 3}, 100, 300, 50, "fault-test", MakeFixedElectionTimeoutSource(100)}, transport_,
         StableStore::Open(raft_directory, storage_), LogStore::Open(raft_directory / "log", storage_, 0), machine_,
         SnapshotStore::Open(raft_directory / "snapshots", storage_));
+    // Match NodeDirectory's durable directory setup before any vote or fault.
+    // Syncing HARD_STATE's directory later cannot persist raft's name in root.
+    storage_->SyncDirectory(raft_directory);
+    storage_->SyncDirectory(root_);
   }
 
   ~FaultInjectedNode() {
@@ -175,6 +185,19 @@ class FaultInjectedNode {
   auto Node() -> SynchronousTestNode & { return *node_; }
   auto Storage() -> PowerLossStorage & { return *storage_; }
   auto Transport() -> InMemoryRaftTransport & { return *transport_; }
+
+  void PowerCycle() {
+    node_.reset();
+    transport_->Clear();
+    storage_->DisableFailure();
+    storage_->PowerLoss();
+    machine_ = std::make_shared<KvStateMachine>();
+    auto recovered = RecoverRaftPersistentState(root_ / "raft", storage_, machine_);
+    node_ = std::make_unique<SynchronousTestNode>(
+        RaftNodeConfig{1, {1, 2, 3}, 100, 300, 50, "fault-test", MakeFixedElectionTimeoutSource(100)}, transport_,
+        std::move(recovered.stable_store_), std::move(recovered.log_store_), machine_,
+        std::move(recovered.snapshot_store_));
+  }
 
   void ElectReady() {
     node_->Tick(100);
@@ -203,6 +226,144 @@ class FaultInjectedNode {
   std::shared_ptr<InMemoryRaftTransport> transport_;
   std::shared_ptr<KvStateMachine> machine_;
   std::unique_ptr<SynchronousTestNode> node_;
+};
+
+// Test-owned synchronization at existing virtual storage/FSM boundaries. The
+// protocol owner keeps polling/receiving while a real executor worker is blocked.
+class WorkGate {
+ public:
+  void Arm() {
+    std::lock_guard lock(mutex_);
+    armed_ = true;
+  }
+  void BlockIfArmed() {
+    std::unique_lock lock(mutex_);
+    if (!armed_) return;
+    entered_ = true;
+    ++entries_;
+    changed_.wait(lock, [&] { return released_; });
+    armed_ = false;
+  }
+  auto Entered() -> bool {
+    std::lock_guard lock(mutex_);
+    return entered_;
+  }
+  auto Entries() -> size_t {
+    std::lock_guard lock(mutex_);
+    return entries_;
+  }
+  void Release() {
+    std::lock_guard lock(mutex_);
+    released_ = true;
+    changed_.notify_all();
+  }
+
+ private:
+  std::mutex mutex_;
+  std::condition_variable changed_;
+  bool armed_{false}, entered_{false}, released_{false};
+  size_t entries_{0};
+};
+
+class PausedAppendStorage : public PosixDurableStorage {
+ public:
+  WorkGate append_;
+  WorkGate snapshot_read_;
+  void AppendFileDurable(const std::filesystem::path &path, const std::vector<std::byte> &bytes) override {
+    append_.BlockIfArmed();
+    PosixDurableStorage::AppendFileDurable(path, bytes);
+  }
+  auto ReadFileRange(const std::filesystem::path &path, uint64_t offset, size_t maximum)
+      -> std::vector<std::byte> override {
+    if (path.filename().string().find("SNAPSHOT-") == 0) snapshot_read_.BlockIfArmed();
+    return PosixDurableStorage::ReadFileRange(path, offset, maximum);
+  }
+};
+
+class PausedApplyMachine : public KvStateMachine {
+ public:
+  WorkGate apply_;
+  void Apply(const ReplicatedLogEntry &entry) override {
+    apply_.BlockIfArmed();
+    KvStateMachine::Apply(entry);
+  }
+};
+
+class AsyncFaultNode {
+ public:
+  explicit AsyncFaultNode(std::string_view suffix)
+      : root_(std::filesystem::temp_directory_path() /
+              ("bustub-raft-async-" + std::to_string(getpid()) + "-" + std::string(suffix))),
+        storage_(std::make_shared<PausedAppendStorage>()),
+        transport_(std::make_shared<InMemoryRaftTransport>()),
+        machine_(std::make_shared<PausedApplyMachine>()) {
+    storage_->RemoveTree(root_);
+    Open();
+  }
+  ~AsyncFaultNode() {
+    // A failed assertion must not leave the worker blocked during Raft teardown.
+    storage_->append_.Release();
+    storage_->snapshot_read_.Release();
+    machine_->apply_.Release();
+    node_.reset();
+    storage_->RemoveTree(root_);
+  }
+  auto Node() -> RaftNode & { return *node_; }
+  auto Transport() -> InMemoryRaftTransport & { return *transport_; }
+  auto Storage() -> PausedAppendStorage & { return *storage_; }
+  auto Machine() -> PausedApplyMachine & { return *machine_; }
+  template <typename Predicate>
+  void PollUntil(Predicate ready) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!ready()) {
+      node_->Poll();
+      if (std::chrono::steady_clock::now() >= deadline) throw std::runtime_error("async test progress timed out");
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  }
+  void Idle() {
+    PollUntil([&] { return !node_->Busy(); });
+  }
+  void Restart() {
+    node_.reset();
+    transport_->Clear();
+    machine_ = std::make_shared<PausedApplyMachine>();
+    Open();
+  }
+  void ElectReady() {
+    node_->Tick(100);
+    Idle();
+    transport_->Clear();
+    node_->Receive(2, RequestVoteResponse{1, true});
+    Idle();
+    const auto request = TakeAppendForTwo();
+    node_->Receive(2, AppendEntriesResponse{1, request.request_id_, true, 1, std::nullopt, 0, std::nullopt});
+    Idle();
+    transport_->Clear();
+    if (!node_->LeaderReady()) throw std::runtime_error("async fixture did not commit its NOOP");
+  }
+  auto TakeAppendForTwo() -> AppendEntriesRequest {
+    for (const auto &envelope : transport_->TakeAll()) {
+      if (envelope.to_ == 2 && std::holds_alternative<AppendEntriesRequest>(envelope.message_)) {
+        return std::get<AppendEntriesRequest>(envelope.message_);
+      }
+    }
+    throw std::runtime_error("expected AppendEntries to voter 2");
+  }
+
+ private:
+  void Open() {
+    auto recovered = RecoverRaftPersistentState(root_, storage_, machine_);
+    node_ = std::make_unique<RaftNode>(
+        RaftNodeConfig{1, {1, 2, 3}, 100, 300, 50, "async-fault", MakeFixedElectionTimeoutSource(100)}, transport_,
+        std::move(recovered.stable_store_), std::move(recovered.log_store_), machine_,
+        std::move(recovered.snapshot_store_));
+  }
+  std::filesystem::path root_;
+  std::shared_ptr<PausedAppendStorage> storage_;
+  std::shared_ptr<InMemoryRaftTransport> transport_;
+  std::shared_ptr<PausedApplyMachine> machine_;
+  std::unique_ptr<RaftNode> node_;
 };
 
 struct InstallRecoveryState {
@@ -725,6 +886,424 @@ TEST(RaftNodeTest, LiveInstallSnapshotRejectsInvalidInnerStateBeforeExactCoverAu
 }
 
 // M3-T05: a fixed seed produces a replayable timeout sequence while retaining the production interval contract.
+TEST(RaftNodeTest, GrantedVoteSurvivesPowerLossAndRejectsOtherCandidateInSameTerm) {
+  FaultInjectedNode fixture("vote-ack-power-loss");
+  fixture.Node().Receive(2, RequestVoteRequest{7, 2, 0, 0});
+  auto replies = fixture.Transport().TakeAll();
+  ASSERT_EQ(replies.size(), 1);
+  ASSERT_EQ(replies.front().to_, 2);
+  ASSERT_TRUE(std::get<RequestVoteResponse>(replies.front().message_).vote_granted_);
+
+  // The positive reply has already escaped. Forget RAM and unsynced storage.
+  fixture.PowerCycle();
+  EXPECT_EQ(fixture.Node().CurrentTerm(), 7);
+  fixture.Node().Receive(3, RequestVoteRequest{7, 3, 0, 0});
+  fixture.Node().Receive(2, RequestVoteRequest{7, 2, 0, 0});
+  replies = fixture.Transport().TakeAll();
+  ASSERT_EQ(replies.size(), 2);
+  EXPECT_EQ(replies[0].to_, 3);
+  EXPECT_FALSE(std::get<RequestVoteResponse>(replies[0].message_).vote_granted_);
+  EXPECT_EQ(replies[1].to_, 2);
+  EXPECT_TRUE(std::get<RequestVoteResponse>(replies[1].message_).vote_granted_);
+
+  // Safety must not prevent voting in a later term. Persist that decision too.
+  fixture.Node().Receive(3, RequestVoteRequest{8, 3, 0, 0});
+  replies = fixture.Transport().TakeAll();
+  ASSERT_EQ(replies.size(), 1);
+  EXPECT_TRUE(std::get<RequestVoteResponse>(replies[0].message_).vote_granted_);
+  fixture.PowerCycle();
+  fixture.Node().Receive(2, RequestVoteRequest{8, 2, 0, 0});
+  replies = fixture.Transport().TakeAll();
+  ASSERT_EQ(replies.size(), 1);
+  EXPECT_FALSE(std::get<RequestVoteResponse>(replies[0].message_).vote_granted_);
+}
+
+TEST(RaftNodeTest, PreviousTermMajorityWaitsForCurrentTermEntry) {
+  ThreeNodeKvCluster cluster("old-term-majority", 1);
+  cluster.ElectOne();
+  // Node 2 durably receives index 2, but its ACK never reaches node 1.
+  cluster.SetNodeOnePartitioned(true);
+  cluster.Transport().SetLinkEnabled(1, 2, true);
+  ASSERT_EQ(
+      cluster.Node(1).Propose(EntryType::KV_COMMAND, KvCommandCodec::Encode({1, KvOperation::PUT, "balance", "90"})),
+      2);
+  cluster.Transport().DeliverAll();
+  ASSERT_EQ(cluster.Node(2).LastLogIndex(), 2);
+  ASSERT_EQ(cluster.Node(2).CommitIndex(), 1);
+  cluster.SetNodeOnePartitioned(true);
+
+  cluster.Node(2).Tick(200);
+  // Deliver real RPCs until voter 3 has index 2. One-entry append batches keep
+  // the term-2 NOOP at index 3 from arriving in the same request.
+  for (size_t delivered = 0; cluster.Node(3).LastLogIndex() < 2 && delivered < 20; ++delivered) {
+    ASSERT_TRUE(cluster.Transport().DeliverOne());
+  }
+  ASSERT_EQ(cluster.Node(2).Role(), RaftRole::LEADER);
+  ASSERT_EQ(cluster.Node(2).CurrentTerm(), 2);
+  ASSERT_EQ(cluster.Node(3).LastLogIndex(), 2);
+  // The only queued message is the genuine ACK from voter 3 for that old entry.
+  ASSERT_EQ(cluster.Transport().Pending(), 1);
+  ASSERT_TRUE(cluster.Transport().DeliverOne());
+  EXPECT_EQ(cluster.Node(2).CommitIndex(), 1);
+  EXPECT_EQ(cluster.Node(2).LastApplied(), 1);
+  EXPECT_FALSE(cluster.Machine(2).Get("balance").has_value());
+
+  cluster.Transport().DeliverAll();
+  EXPECT_TRUE(cluster.Node(2).LeaderReady());
+  EXPECT_EQ(cluster.Node(2).CommitIndex(), 3);
+  EXPECT_EQ(cluster.Node(3).CommitIndex(), 3);
+  EXPECT_EQ(cluster.Machine(2).Get("balance"), "90");
+  EXPECT_EQ(cluster.Machine(3).Get("balance"), "90");
+}
+
+TEST(RaftNodeTest, FollowerAppendAckSurvivesPowerLossBeforeCommit) {
+  FaultInjectedNode fixture("follower-ack-power-loss");
+  const ReplicatedLogEntry entry{1, 1, 4, EntryType::KV_COMMAND,
+                                 KvCommandCodec::Encode({1, KvOperation::PUT, "balance", "90"})};
+  fixture.Node().Receive(2, AppendEntriesRequest{4, 2, 10, 0, 0, {entry}, 0, std::nullopt});
+  const auto replies = fixture.Transport().TakeAll();
+  ASSERT_EQ(replies.size(), 1);
+  const auto &ack = std::get<AppendEntriesResponse>(replies.front().message_);
+  ASSERT_TRUE(ack.success_);
+  ASSERT_EQ(ack.match_index_, 1);
+  EXPECT_EQ(fixture.Node().LastApplied(), 0);
+
+  fixture.PowerCycle();
+  ASSERT_TRUE(fixture.Node().Log().EntryAt(1));
+  ASSERT_EQ(fixture.Node().Log().EntryAt(1)->payload_, entry.payload_);
+  EXPECT_EQ(fixture.Node().CommitIndex(), 0);
+  EXPECT_EQ(fixture.Node().LastApplied(), 0);
+  fixture.Node().Receive(2, AppendEntriesRequest{4, 2, 11, 1, 4, {}, 1, std::nullopt});
+  EXPECT_EQ(fixture.Node().PublishedAppliedIndex(), 1);
+  fixture.PowerCycle();
+  EXPECT_EQ(fixture.Node().CommitIndex(), 1);
+  EXPECT_EQ(fixture.Node().PublishedAppliedIndex(), 1);
+  EXPECT_EQ(fixture.Node().Log().EntryAt(1)->payload_, entry.payload_);
+}
+
+TEST(RaftNodeTest, FailedFollowerAppendOrReplacementNeverAcknowledgesSuccess) {
+  for (const bool replace : {false, true}) {
+    for (const auto fault : {StorageFaultPoint::BEFORE_WRITE, StorageFaultPoint::AFTER_FSYNC}) {
+      SCOPED_TRACE(replace);
+      SCOPED_TRACE(static_cast<uint32_t>(fault));
+      FaultInjectedNode fixture("follower-persist-failure");
+      const ReplicatedLogEntry old{1, 1, 1, EntryType::KV_COMMAND,
+                                   KvCommandCodec::Encode({1, KvOperation::PUT, "balance", "100"})};
+      fixture.Node().Receive(
+          2, AppendEntriesRequest{2, 2, 1, 0, 0, replace ? std::vector{old} : std::vector<ReplicatedLogEntry>{}, 0,
+                                  std::nullopt});
+      fixture.Transport().Clear();
+      const ReplicatedLogEntry next{1, 1, 2, EntryType::KV_COMMAND,
+                                    KvCommandCodec::Encode({1, KvOperation::PUT, "balance", "90"})};
+      fixture.Storage().FailAt({fault, 1});
+      EXPECT_THROW(fixture.Node().Receive(2, AppendEntriesRequest{2, 2, 2, 0, 0, {next}, 1, std::nullopt}),
+                   std::runtime_error);
+      EXPECT_TRUE(fixture.Storage().FaultTriggered());
+      EXPECT_EQ(fixture.Node().Role(), RaftRole::STOPPED);
+      EXPECT_EQ(fixture.Transport().Pending(), 0);
+      EXPECT_EQ(fixture.Node().CommitIndex(), 0);
+      EXPECT_EQ(fixture.Node().PublishedAppliedIndex(), 0);
+    }
+  }
+}
+
+TEST(RaftNodeTest, ShortAppendCommitsOnlyMatchedPrefixAndDoesNotTruncateMatchingSuffix) {
+  ThreeNodeKvCluster cluster("short-append-boundary");
+  const ReplicatedLogEntry first{1, 1, 1, EntryType::KV_COMMAND,
+                                 KvCommandCodec::Encode({1, KvOperation::PUT, "balance", "100"})};
+  const ReplicatedLogEntry second{1, 2, 1, EntryType::KV_COMMAND,
+                                  KvCommandCodec::Encode({1, KvOperation::PUT, "balance", "90"})};
+  const ReplicatedLogEntry old_tail{1, 3, 1, EntryType::KV_COMMAND,
+                                    KvCommandCodec::Encode({1, KvOperation::PUT, "balance", "wrong-tail"})};
+  auto &node = cluster.Node(1);
+  node.Receive(2, AppendEntriesRequest{2, 2, 10, 0, 0, {first, second, old_tail}, 0, std::nullopt});
+  // A heartbeat proves only index 1, even if this follower has extra entries.
+  node.Receive(2, AppendEntriesRequest{2, 2, 11, 1, 1, {}, 3, std::nullopt});
+  EXPECT_EQ(node.CommitIndex(), 1);
+  EXPECT_EQ(cluster.Machine(1).Get("balance"), "100");
+  node.Receive(2, AppendEntriesRequest{2, 2, 12, 1, 1, {second}, 3, std::nullopt});
+  EXPECT_EQ(node.CommitIndex(), 2);
+  EXPECT_EQ(node.LastLogIndex(), 3);  // A shorter duplicate cannot discard index 3.
+  ASSERT_TRUE(node.Log().EntryAt(3));
+  EXPECT_EQ(node.Log().EntryAt(3)->payload_, old_tail.payload_);
+  EXPECT_EQ(cluster.Machine(1).Get("balance"), "90");
+  const ReplicatedLogEntry replacement{1, 3, 2, EntryType::KV_COMMAND,
+                                       KvCommandCodec::Encode({1, KvOperation::PUT, "balance", "80"})};
+  node.Receive(2, AppendEntriesRequest{2, 2, 13, 2, 1, {replacement}, 3, std::nullopt});
+  EXPECT_EQ(node.PublishedAppliedIndex(), 3);
+  EXPECT_EQ(cluster.Machine(1).Get("balance"), "80");
+  cluster.Restart(1);
+  EXPECT_EQ(cluster.Machine(1).Get("balance"), "80");
+}
+
+TEST(RaftNodeTest, HigherTermDuringAppendSuppressesOldTrafficAndUncommittedApply) {
+  AsyncFaultNode fixture("term-during-append");
+  fixture.ElectReady();
+  fixture.Storage().append_.Arm();
+  ASSERT_EQ(fixture.Node().Propose(EntryType::KV_COMMAND,
+                                   KvCommandCodec::Encode({1, KvOperation::PUT, "balance", "wrong-old"})),
+            2);
+  fixture.PollUntil([&] { return fixture.Storage().append_.Entered(); });
+  ASSERT_TRUE(fixture.Node().Busy());
+  EXPECT_EQ(fixture.Node().LastLogIndex(), 1);
+  EXPECT_EQ(fixture.Transport().Pending(), 0);
+
+  fixture.Node().Receive(3, RequestVoteRequest{2, 3, 1, 1});
+  EXPECT_FALSE(fixture.Node().LeaderReady());
+  EXPECT_FALSE(fixture.Node().StartReadIndex(77));
+  fixture.Storage().append_.Release();
+  fixture.Idle();
+  EXPECT_EQ(fixture.Node().Role(), RaftRole::FOLLOWER);
+  EXPECT_EQ(fixture.Node().CurrentTerm(), 2);
+  EXPECT_EQ(fixture.Node().LastLogIndex(), 2);
+  EXPECT_EQ(fixture.Node().PublishedAppliedIndex(), 1);
+  EXPECT_FALSE(fixture.Machine().Get("balance"));
+  const auto replies = fixture.Transport().TakeAll();
+  ASSERT_EQ(replies.size(), 1);
+  EXPECT_EQ(replies.front().to_, 3);
+  const auto &vote = std::get<RequestVoteResponse>(replies.front().message_);
+  EXPECT_EQ(vote.term_, 2);
+  EXPECT_FALSE(vote.vote_granted_);  // Candidate lacks the now-durable suffix.
+
+  fixture.Restart();
+  EXPECT_EQ(fixture.Node().LastLogIndex(), 2);
+  EXPECT_EQ(fixture.Node().PublishedAppliedIndex(), 1);
+  EXPECT_FALSE(fixture.Machine().Get("balance"));
+  const ReplicatedLogEntry replacement{1, 2, 2, EntryType::KV_COMMAND,
+                                       KvCommandCodec::Encode({1, KvOperation::PUT, "balance", "90"})};
+  fixture.Node().Receive(3, AppendEntriesRequest{2, 3, 100, 1, 1, {replacement}, 2, std::nullopt});
+  fixture.Idle();
+  EXPECT_EQ(fixture.Node().PublishedAppliedIndex(), 2);
+  EXPECT_EQ(fixture.Machine().Get("balance"), "90");
+  fixture.Restart();
+  EXPECT_EQ(fixture.Machine().Get("balance"), "90");
+}
+
+TEST(RaftNodeTest, ReadRoundWaitsForBlockedCommittedApplyToPublish) {
+  AsyncFaultNode fixture("read-during-apply");
+  fixture.ElectReady();
+  ASSERT_TRUE(fixture.Node().StartReadIndex(91));
+  fixture.Idle();
+  const auto read = fixture.TakeAppendForTwo();
+  ASSERT_EQ(read.read_context_, 91);
+  ASSERT_EQ(
+      fixture.Node().Propose(EntryType::KV_COMMAND, KvCommandCodec::Encode({1, KvOperation::PUT, "balance", "90"})), 2);
+  fixture.Idle();
+  const auto write = fixture.TakeAppendForTwo();
+
+  fixture.Machine().apply_.Arm();
+  fixture.Node().Receive(2, AppendEntriesResponse{1, write.request_id_, true, 2, std::nullopt, 0, std::nullopt});
+  fixture.PollUntil([&] { return fixture.Machine().apply_.Entered(); });
+  ASSERT_EQ(fixture.Node().CommitIndex(), 2);
+  EXPECT_EQ(fixture.Node().LastApplied(), 1);
+  EXPECT_EQ(fixture.Node().PublishedAppliedIndex(), 1);
+  fixture.Node().Receive(2, AppendEntriesResponse{1, read.request_id_, true, 1, std::nullopt, 0, 91});
+  EXPECT_FALSE(fixture.Node().TakeReadIndex(91));
+  EXPECT_EQ(fixture.Node().PublishedAppliedIndex(), 1);
+
+  fixture.Machine().apply_.Release();
+  fixture.Idle();
+  EXPECT_EQ(fixture.Node().TakeReadIndex(91), 2);
+  EXPECT_EQ(fixture.Node().PublishedAppliedIndex(), 2);
+  EXPECT_EQ(fixture.Machine().Get("balance"), "90");
+  EXPECT_FALSE(fixture.Node().TakeReadIndex(91));
+}
+
+TEST(RaftNodeTest, HigherTermStillStopsLeaderWhenPendingRpcQueueIsFull) {
+  AsyncFaultNode fixture("term-at-full-queue");
+  fixture.ElectReady();
+  fixture.Storage().append_.Arm();
+  ASSERT_EQ(
+      fixture.Node().Propose(EntryType::KV_COMMAND, KvCommandCodec::Encode({1, KvOperation::PUT, "balance", "90"})), 2);
+  fixture.PollUntil([&] { return fixture.Storage().append_.Entered(); });
+  // These valid repeated vote replies occupy all 32 pending slots while IO is blocked.
+  for (size_t i = 0; i < 32; ++i) fixture.Node().Receive(2, RequestVoteResponse{1, true});
+  fixture.Node().Receive(3, RequestVoteRequest{2, 3, 2, 1});
+  EXPECT_FALSE(fixture.Node().LeaderReady());
+  EXPECT_FALSE(fixture.Node().StartReadIndex(93));
+  fixture.Storage().append_.Release();
+  fixture.Idle();
+  EXPECT_EQ(fixture.Node().Role(), RaftRole::FOLLOWER);
+  EXPECT_EQ(fixture.Node().CurrentTerm(), 2);
+  EXPECT_EQ(fixture.Node().PublishedAppliedIndex(), 1);
+  EXPECT_FALSE(fixture.Machine().Get("balance"));
+  // The dropped request is retried after pressure clears; the node must progress.
+  fixture.Transport().Clear();
+  fixture.Node().Receive(3, RequestVoteRequest{2, 3, 2, 1});
+  fixture.Idle();
+  const auto replies = fixture.Transport().TakeAll();
+  ASSERT_EQ(replies.size(), 1);
+  EXPECT_TRUE(std::get<RequestVoteResponse>(replies.front().message_).vote_granted_);
+}
+
+TEST(RaftNodeTest, SnapshotWorkerCompletionCannotSendAfterLeaderLosesTerm) {
+  AsyncFaultNode fixture("snapshot-completion-after-term");
+  fixture.ElectReady();
+  ASSERT_EQ(fixture.Node().Propose(EntryType::KV_COMMAND,
+                                   KvCommandCodec::Encode({1, KvOperation::PUT, "balance", std::string(8192, '9')})),
+            2);
+  fixture.Idle();
+  auto append = fixture.TakeAppendForTwo();
+  fixture.Node().Receive(2, AppendEntriesResponse{1, append.request_id_, true, 2, std::nullopt, 0, std::nullopt});
+  fixture.Idle();
+  ASSERT_TRUE(fixture.Node().CreateSnapshot());
+  fixture.Idle();
+  ASSERT_EQ(fixture.Node().Log().SnapshotBaseIndex(), 2);
+  fixture.Transport().Clear();
+  fixture.Node().Tick(150);
+  fixture.Idle();
+  append = fixture.TakeAppendForTwo();
+  fixture.Node().Receive(2, AppendEntriesResponse{1, append.request_id_, false, 0, std::nullopt, 1, std::nullopt});
+  fixture.Idle();
+  const auto offers = fixture.Transport().TakeAll();
+  ASSERT_EQ(offers.size(), 1);
+  const auto offer = std::get<SnapshotOfferRequest>(offers.front().message_);
+  fixture.Storage().snapshot_read_.Arm();
+  fixture.Node().Receive(2, SnapshotOfferResponse{1, offer.request_id_, SnapshotOfferStatus::Unsupported, true});
+  fixture.PollUntil([&] { return fixture.Storage().snapshot_read_.Entered(); });
+  fixture.Node().Receive(3, RequestVoteRequest{2, 3, 2, 1});
+  fixture.Idle();
+  ASSERT_EQ(fixture.Node().CurrentTerm(), 2);
+  ASSERT_EQ(fixture.Node().Role(), RaftRole::FOLLOWER);
+  fixture.Transport().Clear();
+  fixture.Storage().snapshot_read_.Release();
+  fixture.Node().Drain();    // Join the actual IO/codec worker, not a timing sleep.
+  fixture.Node().Tick(151);  // Poll again after Drain has cleared its suppression flag.
+  fixture.Idle();
+  EXPECT_EQ(fixture.Transport().Pending(), 0);
+  EXPECT_EQ(fixture.Node().PublishedAppliedIndex(), 2);
+  EXPECT_EQ(fixture.Machine().Get("balance"), std::string(8192, '9'));
+}
+
+TEST(RaftNodeTest, QueuedSnapshotDecodeCannotInstallAfterSessionOrTermReplacement) {
+  for (const bool change_term : {false, true}) {
+    SCOPED_TRACE(change_term);
+    AsyncFaultNode fixture("stale-incoming-decode");
+    fixture.ElectReady();
+    const auto initial = KvCommandCodec::Encode({1, KvOperation::PUT, "balance", std::string(8192, '9')});
+    ASSERT_EQ(fixture.Node().Propose(EntryType::KV_COMMAND, initial), 2);
+    fixture.Idle();
+    const auto append = fixture.TakeAppendForTwo();
+    fixture.Node().Receive(2, AppendEntriesResponse{1, append.request_id_, true, 2, std::nullopt, 0, std::nullopt});
+    fixture.Idle();
+    ASSERT_TRUE(fixture.Node().CreateSnapshot());
+    fixture.Idle();
+    fixture.Transport().Clear();
+    fixture.Node().Tick(150);
+    fixture.Idle();
+    auto outgoing = fixture.Transport().TakeAll();
+    std::map<NodeId, SnapshotOfferRequest> offers;
+    for (const auto &envelope : outgoing) {
+      if (const auto *offer = std::get_if<SnapshotOfferRequest>(&envelope.message_)) {
+        offers.emplace(envelope.to_, *offer);
+      } else if (const auto *request = std::get_if<AppendEntriesRequest>(&envelope.message_)) {
+        fixture.Node().Receive(envelope.to_,
+                               AppendEntriesResponse{1, request->request_id_, false, 0, std::nullopt, 1, std::nullopt});
+        fixture.Idle();
+        for (const auto &reply : fixture.Transport().TakeAll()) {
+          offers.emplace(reply.to_, std::get<SnapshotOfferRequest>(reply.message_));
+        }
+      }
+    }
+    ASSERT_EQ(offers.size(), 2);
+    fixture.Storage().snapshot_read_.Arm();
+    for (const auto &[peer, offer] : offers) {
+      fixture.Node().Receive(peer, SnapshotOfferResponse{1, offer.request_id_, SnapshotOfferStatus::Unsupported, true});
+      fixture.Idle();
+    }
+    // Both real codec workers are occupied by immutable outgoing reads. Incoming
+    // decoding will queue deterministically, without private executor hooks.
+    fixture.PollUntil([&] { return fixture.Storage().snapshot_read_.Entries() == 2; });
+
+    KvStateMachine leader_state;
+    leader_state.Apply({1, 1, 1, EntryType::NOOP, {}});
+    leader_state.Apply({1, 2, 1, EntryType::KV_COMMAND, initial});
+    for (uint64_t index = 3; index <= 10; ++index) {
+      leader_state.Apply(
+          {1, index, 2, EntryType::KV_COMMAND,
+           KvCommandCodec::Encode({1, KvOperation::PUT, "balance", "incoming-" + std::to_string(index)})});
+    }
+    // A second nonempty value makes the snapshot large enough for actual LZ4.
+    leader_state.Apply({1, 11, 2, EntryType::KV_COMMAND,
+                        KvCommandCodec::Encode({1, KvOperation::PUT, "padding", std::string(8192, 'p')})});
+    const auto old_bytes = leader_state.CreateSnapshot();
+    const RaftSnapshot old{1, 0, "old-transfer", 11, 2, old_bytes.size(), Crc32c(old_bytes)};
+    fixture.Node().Receive(3, SnapshotOfferRequest{2, 3, 100, old, {}, true});
+    fixture.Idle();
+    InstallSnapshotRequest late{
+        2, 3, 101, old.snapshot_id_, 11, 2, 0, old.payload_size_, old.payload_checksum_, true, old_bytes};
+    CompressSnapshotChunk(&late, 100);
+    ASSERT_EQ(late.encoding_, SnapshotEncoding::Lz4);
+    fixture.Node().Receive(3, late);
+    fixture.Idle();
+    EXPECT_EQ(fixture.Node().PublishedAppliedIndex(), 2);
+
+    leader_state.Apply(
+        {1, 12, 2, EntryType::KV_COMMAND, KvCommandCodec::Encode({1, KvOperation::PUT, "balance", "incoming-12"})});
+    const auto new_bytes = leader_state.CreateSnapshot();
+    const RaftSnapshot fresh{1, 0, "new-transfer", 12, 2, new_bytes.size(), Crc32c(new_bytes)};
+    const uint64_t term = change_term ? 3 : 2;
+    fixture.Node().Receive(3, SnapshotOfferRequest{term, 3, 102, fresh, {}, true});
+    fixture.Idle();
+    fixture.Transport().Clear();
+    fixture.Storage().snapshot_read_.Release();
+    fixture.Node().Drain();
+    fixture.Node().Tick(151);
+    fixture.Idle();
+    EXPECT_EQ(fixture.Node().PublishedAppliedIndex(), 2);
+    ASSERT_TRUE(fixture.Node().LatestSnapshot());
+    EXPECT_EQ(fixture.Node().LatestSnapshot()->last_included_index_, 2);
+    EXPECT_EQ(fixture.Transport().Pending(), 0);
+
+    InstallSnapshotRequest current{
+        term, 3, 103, fresh.snapshot_id_, 12, 2, 0, fresh.payload_size_, fresh.payload_checksum_, true, new_bytes};
+    CompressSnapshotChunk(&current, 102);
+    fixture.Node().Receive(3, current);
+    fixture.Idle();
+    fixture.Node().Drain();
+    fixture.Node().Tick(152);
+    fixture.Idle();
+    EXPECT_EQ(fixture.Node().PublishedAppliedIndex(), 12);
+    EXPECT_EQ(fixture.Machine().Get("balance"), "incoming-12");
+    EXPECT_EQ(fixture.Machine().Get("padding"), std::string(8192, 'p'));
+  }
+}
+
+TEST(RaftNodeTest, HigherTermDuringCommittedApplyKeepsDataButCancelsOldReadRound) {
+  AsyncFaultNode fixture("term-during-apply");
+  fixture.ElectReady();
+  ASSERT_TRUE(fixture.Node().StartReadIndex(92));
+  fixture.Idle();
+  const auto read = fixture.TakeAppendForTwo();
+  ASSERT_EQ(
+      fixture.Node().Propose(EntryType::KV_COMMAND, KvCommandCodec::Encode({1, KvOperation::PUT, "balance", "90"})), 2);
+  fixture.Idle();
+  const auto write = fixture.TakeAppendForTwo();
+  fixture.Machine().apply_.Arm();
+  fixture.Node().Receive(2, AppendEntriesResponse{1, write.request_id_, true, 2, std::nullopt, 0, std::nullopt});
+  fixture.PollUntil([&] { return fixture.Machine().apply_.Entered(); });
+  ASSERT_EQ(fixture.Node().CommitIndex(), 2);
+  fixture.Node().Receive(3, RequestVoteRequest{2, 3, 2, 1});
+  // A delayed valid response from the former term must not revive this round.
+  fixture.Node().Receive(2, AppendEntriesResponse{1, read.request_id_, true, 1, std::nullopt, 0, 92});
+  EXPECT_FALSE(fixture.Node().LeaderReady());
+  EXPECT_FALSE(fixture.Node().TakeReadIndex(92));
+  fixture.Machine().apply_.Release();
+  fixture.Idle();
+  EXPECT_EQ(fixture.Node().Role(), RaftRole::FOLLOWER);
+  EXPECT_EQ(fixture.Node().CurrentTerm(), 2);
+  EXPECT_EQ(fixture.Node().PublishedAppliedIndex(), 2);
+  EXPECT_EQ(fixture.Machine().Get("balance"), "90");
+  EXPECT_FALSE(fixture.Node().TakeReadIndex(92));
+  fixture.Restart();
+  EXPECT_EQ(fixture.Node().CommitIndex(), 2);
+  EXPECT_EQ(fixture.Machine().Get("balance"), "90");
+  fixture.Node().Receive(3, AppendEntriesRequest{2, 3, 101, 2, 1, {{1, 3, 2, EntryType::NOOP, {}}}, 3, std::nullopt});
+  fixture.Idle();
+  EXPECT_EQ(fixture.Node().PublishedAppliedIndex(), 3);
+  EXPECT_EQ(fixture.Machine().Get("balance"), "90");
+}
+
 TEST(RaftNodeTest, SeededElectionTimeoutSourceIsDeterministicAndBounded) {
   auto first = MakeSeededElectionTimeoutSource(0x5eed);
   auto replay = MakeSeededElectionTimeoutSource(0x5eed);
@@ -756,7 +1335,9 @@ TEST(RaftNodeTest, FailedHigherTermPersistenceSendsNoRpcResponseForEveryEntryPoi
       AppendEntriesRequest{1, 2, 1, 0, 0, {}, 0, std::nullopt},
       AppendEntriesResponse{1, 1, false, 0, std::nullopt, 1, std::nullopt},
       InstallSnapshotRequest{1, 2, 1, "snapshot", 1, 1, 0, 1, 0, true, {std::byte{0}}},
-      InstallSnapshotResponse{1, 1, true, false, true, 1, 0}};
+      InstallSnapshotResponse{1, 1, true, false, true, 1, 0},
+      SnapshotOfferRequest{1, 2, 1, {1, 2, "target", 2, 1, 4096, 17}, {1, 1, "base", 1, 1, 4096, 19}, true},
+      SnapshotOfferResponse{1, 1, SnapshotOfferStatus::Accepted, true}};
   for (size_t index = 0; index < messages.size(); index++) {
     SCOPED_TRACE(index);
     FaultInjectedNode fixture("failed-higher-term-" + std::to_string(index));
@@ -1303,7 +1884,9 @@ TEST(RaftNodeTest, HeartbeatsCannotStarveMultiChunkSnapshotProgress) {
         if (envelope.from_ != from || envelope.to_ != to) continue;
         offer |= std::holds_alternative<SnapshotOfferRequest>(envelope.message_);
         if (const auto *request = std::get_if<InstallSnapshotRequest>(&envelope.message_)) {
-          if (result) EXPECT_EQ(result->request_id_, request->request_id_);
+          if (result) {
+            EXPECT_EQ(result->request_id_, request->request_id_);
+          }
           result = *request;
         }
       }

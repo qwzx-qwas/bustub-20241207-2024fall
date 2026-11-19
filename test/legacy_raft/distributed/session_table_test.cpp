@@ -309,4 +309,45 @@ TEST(SessionTableTest, V2MalformedAndUnsupportedSnapshotsAreRejectedAtomically) 
   EXPECT_EQ(target.SnapshotRecords(), live_records);
 }
 
+TEST(SessionTableTest, WindowAckAndCloseRestoreRetirementWithoutReexecutingOldRequests) {
+  SessionTable sessions;
+  std::vector<std::vector<std::byte>> responses;
+  for (uint64_t request = 1; request <= 8; ++request) {
+    responses.push_back(WriteResponseCodec::Encode({2, WriteStatus::COMMITTED, request, 3, request + 10}));
+    sessions.RecordCommitted(71, request, LiteralFingerprint(request), responses.back(), true);
+  }
+  EXPECT_EQ(sessions.Classify(71, 9, LiteralFingerprint(9), true), RequestDisposition::WINDOW_FULL);
+  EXPECT_EQ(sessions.Classify(71, 7, LiteralFingerprint(7), true), RequestDisposition::RETRY_LAST);
+  EXPECT_EQ(sessions.Classify(71, 7, LiteralFingerprint(70), true), RequestDisposition::PAYLOAD_MISMATCH);
+  EXPECT_EQ(sessions.GetResponse(71, 7), responses[6]);
+  EXPECT_THROW(sessions.ValidateControl(71, 9, false), std::invalid_argument);
+  EXPECT_THROW(sessions.ValidateControl(71, 6, true), std::invalid_argument);
+
+  const auto before_ack = SessionSnapshotCodec::Encode(sessions);
+  ASSERT_TRUE(sessions.ValidateControl(71, 6, false));
+  EXPECT_EQ(SessionSnapshotCodec::Encode(sessions), before_ack);  // Admission is not Apply.
+  sessions.ApplyControl(71, 6, false, 19, 4);
+  EXPECT_THROW(sessions.ValidateSnapshotBoundary(18), std::runtime_error);
+  EXPECT_NO_THROW(sessions.ValidateSnapshotBoundary(19));
+  SessionTable recovered;
+  SessionSnapshotCodec::DecodeInto(SessionSnapshotCodec::Encode(sessions), &recovered);
+  EXPECT_EQ(recovered.SnapshotRecords().at(71).retired_through_, 6);
+  EXPECT_EQ(recovered.Classify(71, 6, LiteralFingerprint(6), true), RequestDisposition::TOO_OLD);
+  EXPECT_FALSE(recovered.GetResponse(71, 6));
+  EXPECT_EQ(recovered.GetResponse(71, 7), responses[6]);
+  EXPECT_EQ(recovered.GetResponse(71, 8), responses[7]);
+  EXPECT_EQ(recovered.Classify(71, 9, LiteralFingerprint(9), true), RequestDisposition::NEW_REQUEST);
+  EXPECT_FALSE(recovered.ValidateControl(71, 5, false));  // Older ACK cannot move boundary backwards.
+  recovered.ApplyControl(71, 8, true, 20, 4);
+  SessionTable closed;
+  SessionSnapshotCodec::DecodeInto(SessionSnapshotCodec::Encode(recovered), &closed);
+  EXPECT_TRUE(closed.SnapshotRecords().at(71).closed_);
+  EXPECT_TRUE(closed.SnapshotRecords().at(71).results_.empty());
+  EXPECT_EQ(closed.Classify(71, 9, LiteralFingerprint(9), true), RequestDisposition::CLOSED);
+  EXPECT_EQ(closed.Classify(71, 7, LiteralFingerprint(7), true), RequestDisposition::CLOSED);
+  // A separately restored pre-ACK image must still retain all old results.
+  SessionSnapshotCodec::DecodeInto(before_ack, &recovered);
+  EXPECT_EQ(recovered.GetResponse(71, 6), responses[5]);
+}
+
 }  // namespace bustub

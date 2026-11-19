@@ -229,4 +229,82 @@ TEST(RaftRpcCodecTest, RejectsCorruptionTruncationAndInvalidSnapshotChunk) {
   EXPECT_THROW(RaftRpcCodec::Encode({1, 2, RequestVoteResponse{3, false}, ""}), std::runtime_error);
 }
 
+TEST(RaftRpcCodecTest, SnapshotExtensionsMatchIndependentWireFixtures) {
+  // Literal fixtures: big-endian field layout, independently computed bitwise CRC32C.
+  // The codec transports opaque compressed bytes; decompression is tested separately.
+  const RaftSnapshot target{1, 0, "target", 10, 3, 8192, 0x55667788};
+  const RaftSnapshot base{1, 0, "base", 8, 3, 8192, 0x11223344};
+  const std::vector<std::pair<RaftMessage, std::vector<std::byte>>> offers{
+      {SnapshotOfferRequest{3, 1, 17, target, base, false},
+       Hex("42524146543030310000000100000087000000000000000100000000000000020000000167000000070000006a000000"
+           "0000000003000000000000000100000000000000110000000100000006746172676574000000000000000a0000000000"
+           "000003000000000000200055667788000000010000000462617365000000000000000800000000000000030000000000"
+           "002000112233443f7e49e7")},
+      {SnapshotOfferResponse{3, 17, SnapshotOfferStatus::Accepted, false},
+       Hex("4252414654303031000000010000002e0000000000000001000000000000000200000001670000000800000011000000"
+           "00000000030000000000000011015bceea2f")},
+      {SnapshotOfferRequest{3, 1, 17, target, {}, true},
+       Hex("425241465430303100000001000000600000000000000001000000000000000200000001670000000a00000043000000"
+           "0000000003000000000000000100000000000000110000000100000006746172676574000000000000000a0000000000"
+           "00000300000000000020005566778800a13f6e44")},
+      {SnapshotOfferResponse{3, 17, SnapshotOfferStatus::Unsupported, true},
+       Hex("4252414654303031000000010000002e0000000000000001000000000000000200000001670000000b00000011000000"
+           "00000000030000000000000011004d9b5af0")}};
+  for (const auto &[message, golden] : offers) {
+    EXPECT_EQ(RaftRpcCodec::Encode({1, 2, message, "g"}), golden);
+    const auto decoded = RaftRpcCodec::Decode(golden);
+    EXPECT_EQ(decoded.from_, 1);
+    EXPECT_EQ(decoded.to_, 2);
+    if (const auto *request = std::get_if<SnapshotOfferRequest>(&decoded.message_)) {
+      const auto &expected = std::get<SnapshotOfferRequest>(message);
+      EXPECT_EQ(request->term_, 3);
+      EXPECT_EQ(request->request_id_, 17);
+      EXPECT_EQ(request->target_.snapshot_id_, "target");
+      EXPECT_EQ(request->target_.last_included_index_, 10);
+      EXPECT_EQ(request->target_.payload_checksum_, 0x55667788);
+      EXPECT_EQ(request->base_.snapshot_id_, expected.base_.snapshot_id_);
+      EXPECT_EQ(request->extended_, expected.extended_);
+    } else {
+      const auto &response = std::get<SnapshotOfferResponse>(decoded.message_);
+      const auto &expected = std::get<SnapshotOfferResponse>(message);
+      EXPECT_EQ(response.request_id_, 17);
+      EXPECT_EQ(response.status_, expected.status_);
+      EXPECT_EQ(response.extended_, expected.extended_);
+    }
+  }
+  InstallSnapshotRequest reuse{
+      3, 1, 17, "target", 10, 3, 4096, 8192, 0x55667788, true, {}, 16, SnapshotReuse{8192, 4096}};
+  const auto reuse_wire =
+      Hex("425241465430303100000001000000810000000000000001000000000000000200000001670000000900000064000000"
+          "00000000030000000000000001000000000000001100000006746172676574000000000000000a000000000000000300"
+          "000000000010000000000000002000556677880100000000000000000000001001000000000000200000000000000010"
+          "001a3476b4");
+  EXPECT_EQ(RaftRpcCodec::Encode({1, 2, reuse, "g"}), reuse_wire);
+  const auto reused = std::get<InstallSnapshotRequest>(RaftRpcCodec::Decode(reuse_wire).message_);
+  ASSERT_TRUE(reused.reuse_);
+  EXPECT_EQ(reused.offset_, 4096);  // Destination and source offsets are independent.
+  EXPECT_EQ(reused.reuse_->offset_, 8192);
+  EXPECT_EQ(reused.reuse_->length_, 4096);
+  EXPECT_EQ(reused.delta_session_, 16);
+  EXPECT_TRUE(reused.data_.empty());
+  auto compressed = reuse;
+  compressed.reuse_.reset();
+  compressed.data_ = Bytes({0x10, 0x41, 0x01, 0x00});
+  compressed.encoding_ = SnapshotEncoding::Lz4;
+  compressed.raw_size_ = 4096;
+  compressed.encoding_session_ = 17;
+  const auto compressed_wire =
+      Hex("425241465430303100000001000000810000000000000001000000000000000200000001670000000c00000064000000"
+          "00000000030000000000000001000000000000001100000006746172676574000000000000000a000000000000000300"
+          "000000000010000000000000002000556677880100000004104101000000000000000010010000100000000000000000"
+          "11ca1479ed");
+  EXPECT_EQ(RaftRpcCodec::Encode({1, 2, compressed, "g"}), compressed_wire);
+  const auto decoded = std::get<InstallSnapshotRequest>(RaftRpcCodec::Decode(compressed_wire).message_);
+  EXPECT_EQ(decoded.encoding_, SnapshotEncoding::Lz4);
+  EXPECT_EQ(decoded.raw_size_, 4096);
+  EXPECT_EQ(decoded.encoding_session_, 17);
+  EXPECT_EQ(decoded.delta_session_, 16);
+  EXPECT_EQ(decoded.data_, Bytes({0x10, 0x41, 0x01, 0x00}));
+}
+
 }  // namespace bustub
