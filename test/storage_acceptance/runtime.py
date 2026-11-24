@@ -286,6 +286,11 @@ class Cluster:
                     continue
                 event = self.driver.send("STORAGE_STATUS", self.endpoint(node), 0, 1, "", {"phase": "storage_observation"},
                                          timeout_ms=1000)
+                # The bridge records the target, correlation and call/return times
+                # for both protocol responses and transport errors.
+                if event["event"] != "return" or event["status"] != "OK":
+                    unavailable[str(node)] = event
+                    continue
                 try:
                     payload = json.loads(bytes.fromhex(event["payload_hex"]))
                     if payload.get("storage_version") != 1:

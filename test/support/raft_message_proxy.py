@@ -369,6 +369,14 @@ class Proxy:
         # majority link while an old Leader is isolated bidirectionally.
         if (self.controls / "drop").exists() or (self.controls / f"drop-from-{from_node}").exists():
             return
+        if message_type == 3:
+            ceiling = self.controls / f"append-ceiling-from-{from_node}"
+            if ceiling.exists():
+                append = append_summary(message_type, message)
+                last = append["prev_log_index"] + append["entry_count"]
+                if append["entry_count"] and last > int(ceiling.read_text()):
+                    (self.controls / f"blocked-{from_node}-{append['term']}-{last}").touch()
+                    return
         self.forward(frame)
         if message_type == 5:
             self.record_snapshot_request(frame, from_node, to_node, message)

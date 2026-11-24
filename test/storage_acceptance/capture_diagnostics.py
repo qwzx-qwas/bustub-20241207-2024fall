@@ -84,6 +84,7 @@ def main():
     parser.add_argument("--when", choices=("measure", "stall", "restart"), required=True)
     parser.add_argument("--seconds", type=int, default=60)
     parser.add_argument("--stall-seconds", type=int, default=10)
+    parser.add_argument("--min-request-id", type=int, default=0, help="first eligible turnover write for stall sampling")
     parser.add_argument("--captures", type=int, default=1)
     parser.add_argument("--wait-seconds", type=int, default=6600)
     parser.add_argument("--perf", type=Path, default=Path("/usr/lib/linux-tools/6.8.0-142-generic/perf"))
@@ -92,16 +93,63 @@ def main():
     args = parser.parse_args()
     if min(args.seconds, args.stall_seconds, args.captures, args.wait_seconds) <= 0:
         parser.error("durations and counts must be positive")
+    if args.min_request_id < 0 or (args.min_request_id and args.when != "stall"):
+        parser.error("--min-request-id requires stall sampling and a nonnegative ID")
     args.run = args.run.resolve()
     args.output = args.output.resolve()
     args.output.mkdir(parents=True, exist_ok=False)
+    summary = {"captures": 0, "diagnostic_only": True, "min_request_id": args.min_request_id}
+    try:
+        summary["status"] = observe(args, summary)
+    except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
+        summary.update(status="tool_error", error=str(error))
+    summary["tools_succeeded"] = False if summary["status"] == "tool_error" else (True if summary["captures"] else None)
+    (args.output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    return 0 if summary["status"] in ("captured", "no_trigger") else 1
+
+
+def p3_turnover_stage(run):
+    for item in events(run / "stages.jsonl", {}):
+        if item["event"] == "start" and item["stage"] == "turnover":
+            return "turnover_entered"
+    return "turnover_not_entered"
+
+
+def observe(args, summary):
+    def stop_requested():
+        return (args.run / "result.json").exists() or (args.stop_file and args.stop_file.exists())
+
     offsets, nodes, pending, captured = {}, {}, {}, set()
     stage, restart = None, None
-    count, ok = 0, True
     deadline = time.monotonic() + args.wait_seconds
-    while time.monotonic() < deadline:
-        if args.stop_file and args.stop_file.exists():
-            break
+    while True:
+        stopping = stop_requested()
+        if time.monotonic() >= deadline and not (stopping and args.when == "stall"):
+            return "wait_timeout"
+        if args.when == "stall":
+            # Drain complete records even on the last poll, without attaching to stopped nodes.
+            for item in events(args.run / "logical_history.jsonl", offsets):
+                if item["kind"] != "WRITE" or not item["phase"].startswith("turnover_"):
+                    continue
+                if item["event"] == "start":
+                    summary.setdefault("first_turnover_logical_request_id", item["request_id"])
+                    if item["request_id"] >= args.min_request_id:
+                        pending[item["logical_id"]] = item
+                elif item["event"] == "end":
+                    pending.pop(item["logical_id"], None)
+                    if item.get("outcome") == "SUCCESS" and item.get("committed_index") is not None:
+                        summary.setdefault("first_confirmed_turnover_request_id", item["request_id"])
+            if stopping:
+                if p3_turnover_stage(args.run) == "turnover_not_entered":
+                    return "turnover_not_entered"
+                if "first_turnover_logical_request_id" not in summary:
+                    return "turnover_no_logical_write"
+        elif stopping:
+            stages = args.run / "stages.jsonl"
+            if not stages.exists() or stages.stat().st_size == 0:
+                return "workload_not_started"
+        if stopping:
+            return "captured" if captured else "no_trigger"
         for item in events(args.run / "faults.jsonl", offsets):
             if item["event"] == "started":
                 nodes = item["nodes"]
@@ -110,14 +158,9 @@ def main():
             elif item["event"] == "restart_acknowledged":
                 nodes[str(item["node"])] = item["pid"]
                 restart = item
-        for item in events(args.run / "stages.jsonl", offsets):
-            stage = item["stage"] if item["event"] == "start" else None
-        if args.when == "stall":
-            for item in events(args.run / "logical_history.jsonl", offsets):
-                if item["event"] == "start" and item["phase"].startswith("turnover_"):
-                    pending[item["logical_id"]] = item
-                elif item["event"] == "end":
-                    pending.pop(item["logical_id"], None)
+        if args.when != "stall":
+            for item in events(args.run / "stages.jsonl", offsets):
+                stage = item["stage"] if item["event"] == "start" else None
         trigger = None
         if args.when == "measure" and stage == "measure":
             trigger = {"kind": "measure", "id": "measure"}
@@ -129,18 +172,17 @@ def main():
                     trigger = {"kind": "slow_turnover_request", "id": identity, "request": item}
                     break
         if trigger and trigger["id"] not in captured and nodes:
+            if args.when == "stall" and stop_requested():
+                continue  # Re-read the tail after the stop signal, then classify it.
             captured.add(trigger["id"])
-            count += 1
-            ok = capture(args, nodes, trigger, count) and ok
+            count = len(captured)
+            summary["captures"] = count
+            if not capture(args, nodes, trigger, count):
+                return "tool_error"
             print(f"capture {count}: {trigger['kind']} -> {args.output}", flush=True)
             if count == args.captures:
-                break
-        if (args.run / "result.json").exists():
-            break
+                return "captured"
         time.sleep(0.5)
-    (args.output / "summary.json").write_text(json.dumps({"captures": count, "tools_succeeded": ok,
-        "status": "captured" if count else "not_triggered", "diagnostic_only": True}, indent=2) + "\n")
-    return 0 if count and ok else 1
 
 
 if __name__ == "__main__":

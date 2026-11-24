@@ -1,11 +1,88 @@
 """Offline reporting contracts; no nodes, network, or production hooks."""
 
+from copy import deepcopy
 import json
 from pathlib import Path
 import tempfile
+import threading
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
+from capture_diagnostics import observe
+from p2_publication import publication_bounds
 from report import summarize_logical
+from runtime import Cluster
+
+
+class DiagnosticContractsTest(unittest.TestCase):
+    def test_storage_status_preserves_unavailability_and_transport_error(self):
+        cluster = Cluster.__new__(Cluster)
+        cluster.object_storage, cluster.port_base = True, 39100
+        cluster._state_lock, cluster.running = threading.Lock(), {1: 11, 2: 12, 3: 13}
+        unavailable = {"event": "return", "status": "UNAVAILABLE", "endpoint": cluster.endpoint(2),
+                       "call_ns": 100, "return_ns": 108, "correlation": 51,
+                       "payload_hex": b"metadata bodies held by dirty versions or readers".hex()}
+        transport = {"event": "error", "endpoint": cluster.endpoint(3), "call_ns": 110, "return_ns": 120,
+                     "correlation": 52, "error": "cannot connect to client endpoint"}
+        success = {"storage_version": 1, "data_committed_bytes": 4096}
+        cluster.driver = Mock()
+        cluster.driver.send.side_effect = [{"event": "return", "status": "OK",
+                                            "payload_hex": json.dumps(success).encode().hex()},
+                                           deepcopy(unavailable), deepcopy(transport)]
+        sample = cluster.storage_usage()
+        self.assertEqual(sample["details"], {"1": success})
+        self.assertEqual(sample["by_node"], {"1": 4096})
+        self.assertEqual(sample["unavailable"], {"2": unavailable, "3": transport})
+        self.assertFalse(sample["complete"])
+        self.assertIsNone(sample["total_bytes"])
+
+    def test_p2_bound_uses_an_independent_return_in_the_same_term(self):
+        logical = {"logical_id": "L", "phase": "measure", "kind": "WRITE", "outcome": "SUCCESS",
+                   "attempts": 1, "client_id": 7, "request_id": 1, "committed_index": 22}
+        write = {"event": "return", "node_id": 1, "term": 3, "client_id": 7, "request_id": 1,
+                 "status": "COMMITTED", "call_ns": 100, "return_ns": 160, "correlation": 1,
+                 "published_applied_index": 22, "committed_term": 3, "committed_index": 22, "committed_request_id": 1}
+        history = [({"kind": "WRITE", "logical_id": "L"}, write)]
+        for corr, (node, term, published, end) in enumerate(((2, 3, 22, 110), (1, 2, 22, 115),
+                                                              (1, 3, 21, 120), (1, 3, 22, 140)), 2):
+            history.append(({"kind": "STATUS"}, {**write, "status": "OK", "node_id": node, "term": term,
+                                                 "published_applied_index": published, "return_ns": end,
+                                                 "correlation": corr}))
+        logicals = [logical, {**logical, "logical_id": "R", "attempts": 2}]
+        with (patch("p2_publication.records", return_value=logicals),
+              patch("p2_publication.joined_history", return_value=history)):
+            bound, counts = publication_bounds(Path("."))
+        self.assertEqual((bound["witness_correlation"], bound["post_publication_lower_bound_ns"]), (5, 20))
+        self.assertEqual((counts["measured_writes"], counts["single_attempt_successes"],
+                          counts["with_publication_witness"]), (2, 1, 1))
+
+    def test_observer_end_signal_and_wait_deadline_are_distinct(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            args = SimpleNamespace(run=root, stop_file=None, wait_seconds=10, when="stall", min_request_id=29772)
+            (root / "result.json").write_text("{}")
+            stages = root / "stages.jsonl"
+            stages.write_text('{"event":"start","stage":"prepare"}\n')
+            self.assertEqual(observe(args, {}), "turnover_not_entered")
+            with stages.open("a") as log:
+                log.write('{"event":"start","stage":"turnover"}\n')
+            self.assertEqual(observe(args, {}), "turnover_no_logical_write")
+
+            write = {"kind": "WRITE", "phase": "turnover_1", "logical_id": "L1", "request_id": 7}
+            logical = root / "logical_history.jsonl"
+            logical.write_text(json.dumps({**write, "event": "start"}) + "\n")
+            summary = {}
+            self.assertEqual(observe(args, summary), "no_trigger")
+            self.assertEqual(summary, {"first_turnover_logical_request_id": 7})
+            with logical.open("a") as log:
+                log.write(json.dumps({**write, "event": "end", "outcome": "SUCCESS", "committed_index": 81}) + "\n")
+            summary = {}
+            self.assertEqual(observe(args, summary), "no_trigger")
+            self.assertEqual(summary["first_confirmed_turnover_request_id"], 7)
+            (root / "result.json").unlink()
+            with patch("capture_diagnostics.time.monotonic", side_effect=[0, 10]):
+                self.assertEqual(observe(args, {}), "wait_timeout")
 
 
 class LogicalReportTest(unittest.TestCase):

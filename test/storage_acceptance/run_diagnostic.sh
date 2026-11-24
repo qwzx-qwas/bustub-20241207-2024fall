@@ -39,7 +39,7 @@ printf 'Host free space supplied: %s GiB (minimum 11)\n' "$host_free"
 extra=()
 observer=()
 case "$point" in
-  P3) scenario=P3; case_name=P3-c1-r1; observer=(--when stall --stall-seconds 10 --captures 3 --stacks) ;;
+  P3) scenario=P3; case_name=P3-c1-r1; observer=(--when stall --stall-seconds 10 --captures 3 --stacks --min-request-id "${P3_MIN_REQUEST_ID:-0}") ;;
   P1-uniform|P1-hotspot)
     scenario=P1; case_name="${point}-c4-r1"; extra=(--variant "${point#P1-}"); observer=(--when measure) ;;
   P2-c4|P2-c8)
@@ -47,6 +47,21 @@ case "$point" in
   P4) scenario=P4; case_name=P4-c6-r1; extra=(--fixed-rate 1); observer=(--when restart) ;;
   *) echo "Unknown diagnostic point: $point" >&2; exit 2 ;;
 esac
+diag_root=$(mktemp -d "$PWD/test-results/storage-diagnostic-$(date +%Y%m%d-%H%M%S)-${point}-XXXXXX")
+stop_file="$diag_root/observer.stop"
+workload_status=not_started
+test_code=not_started
+observer_code=not_started
+finish() {
+  local code=$?
+  touch -- "$stop_file"
+  printf 'workload=%s\nrunner_exit=%s\nobserver_exit=%s\nscript_exit=%s\n' \
+    "$workload_status" "$test_code" "$observer_code" "$code" | tee "$diag_root/exits.txt"
+}
+trap finish EXIT
+printf '%s\n' 'Diagnostic only: external profiling/ptrace overhead; do not merge with historical baseline.' \
+  > "$diag_root/DIAGNOSTIC_ONLY.txt"
+printf 'Results: %s\n' "$diag_root"
 diag_perf=${DIAG_PERF:-/usr/lib/linux-tools/6.8.0-142-generic/perf}
 if [[ ${3:-} == --no-perf ]]; then
   observer+=(--no-perf --stacks)
@@ -67,17 +82,19 @@ if [[ ${3:-} != --no-perf ]]; then
   # workload when this WSL kernel cannot provide the selected sampling event.
   sudo -n -- "$diag_perf" stat -e cpu-clock:u -- true
 fi
-diag_root=$(mktemp -d "$PWD/test-results/storage-diagnostic-$(date +%Y%m%d-%H%M%S)-${point}-XXXXXX")
-stop_file="$diag_root/observer.stop"
-trap 'touch -- "$stop_file"' EXIT
-printf '%s\n' 'Diagnostic only: external profiling/ptrace overhead; do not merge with historical baseline.' \
-  > "$diag_root/DIAGNOSTIC_ONLY.txt"
-printf 'Results: %s\n' "$diag_root"
-sudo -n -- python3 test/storage_acceptance/capture_diagnostics.py \
+sudo -n -- bash -c '
+  owner=$1 profile=$2
+  shift 2
+  code=0
+  python3 test/storage_acceptance/capture_diagnostics.py "$@" || code=$?
+  if [[ -d $profile ]]; then chown -R -- "$owner" "$profile" || exit 1; fi
+  exit "$code"
+' _ "$(id -u):$(id -g)" "$diag_root/profile" \
   --run "$diag_root/$scenario/$case_name" --output "$diag_root/profile" \
   --stop-file "$stop_file" --seconds 60 "${observer[@]}" \
   > "$diag_root/capture.log" 2>&1 &
 observer_pid=$!
+workload_status=starting
 test_code=0
 python3 test/storage_acceptance/run.py "$scenario" \
   --build .cache/final-acceptance/build --output "$diag_root/$scenario" \
@@ -85,11 +102,23 @@ python3 test/storage_acceptance/run.py "$scenario" \
   --storage-template docs/storage_redesign/node-storage.example.conf "${extra[@]}" \
   > "$diag_root/run.log" 2>&1 || test_code=$?
 touch -- "$stop_file"
+if [[ $point == P3 ]]; then
+  # Read the final small stage journal even if the observer exited early.
+  workload_status=$(PYTHONPATH=test/storage_acceptance python3 -B -c '
+import sys
+from pathlib import Path
+from capture_diagnostics import p3_turnover_stage
+print(p3_turnover_stage(Path(sys.argv[1])))
+' "$diag_root/$scenario/$case_name") || workload_status=stage_unknown
+elif [[ -s $diag_root/$scenario/$case_name/stages.jsonl ]]; then
+  workload_status=exited
+else
+  workload_status=startup_failed
+fi
 observer_code=0
 wait "$observer_pid" || observer_code=$?
-printf 'test_exit=%s observer_exit=%s\nResults: %s\n' "$test_code" "$observer_code" "$diag_root"
-if [[ -d $diag_root/profile ]]; then
-  # Only this new diagnostic directory, never the database or historic results.
-  sudo chown -R -- "$(id -u):$(id -g)" "$diag_root/profile"
-fi
-exit "$((test_code != 0 || observer_code != 0))"
+if (( test_code != 0 )); then exit "$test_code"; fi
+case "$workload_status" in
+  startup_failed|turnover_not_entered|stage_unknown) exit 1 ;;
+esac
+exit "$observer_code"

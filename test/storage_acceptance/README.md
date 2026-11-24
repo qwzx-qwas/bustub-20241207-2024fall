@@ -345,6 +345,77 @@ check (the old clang-14 build example above describes the historical baseline).
 
 本轮代理观察同时识别原文、增量和压缩快照请求；逻辑进度按原始/复用长度计算，仍要求匹配 type 6 的非 stale 完成响应，随后验证目标数据。C5 业务与故障判据不变；只识别旧 type 5 会漏判已经发生的压缩安装。
 
+## 2026-11-20 诊断和窗口写回归（已写，尚未运行）
+
+以下命令适用于 `bb100d487a02` 的本地测试侧补丁。P3 和 F35 独立运行，各自使用新目录。P2 读取 10 月 12 日的六个历史点。
+
+| 项目与层次 | 输入、实际路径和独立判据 | 已有覆盖、最小改坏例子和证据边界 |
+| --- | --- | --- |
+| P3 资源采样，测试工具回归 | `test_storage_status_preserves_unavailability_and_transport_error` 给实际 `Cluster.storage_usage` 一次 4096 字节成功、一次协议 UNAVAILABLE 和一次传输错误。后两份原始事件须按目标节点保留，总量须为 null | 既有报告测试检查耗时与吞吐。对错误正文直接解析 JSON 会丢失真实响应，错误按零计入则会产生虚假总量 |
+| 观察器，测试工具回归 | `test_observer_end_signal_and_wait_deadline_are_distinct` 在已有停止信号时检查 prepare-only、进入 turnover 尚无逻辑写、阈值以下的逻辑写开始和已确认回执，并区分等待截止 | 若把任意阶段当成周转开始，prepare-only 断言会失败。runner 退出码独立保留 |
+| P2，历史遥测 | `p2_publication.py` 用 logical_id 和桥接 correlation 关联单次成功写。取同一节点、任期内覆盖目标提交索引且先返回的独立响应，计算从其返回到目标返回的下界；输出见证 correlation 及四个计数 | 既有调用内外耗时继续复用。`test_p2_bound_uses_an_independent_return_in_the_same_term` 的人工时间线要求 20 ns，放宽任期或索引匹配会选错见证。该量包含响应返回路径，无性能判退阈值 |
+| F35，真实三节点 Raft、SQL、会话 E2E | `raft_window_ack_failover.sh` 在两个 Follower 入站代理先设上限，再发同一 piggyback 请求。需有旧任期业务条目被拦及旧 Leader 正式发布水位证据，才 SIGKILL。新任期旧身份须 RESULT_EXPIRED，重试前、重试后、回放后强读应为 10、17、17，回执字节相同 | 归档 F35 已有 ACK 和业务都提交后换主，M6 已有提交后丢响应。漏持久保留 ACK 会使旧身份检查失败，重复递增会读到 24。默认 harness 是文件后端，此项未增加对象层或设备掉电覆盖 |
+
+**稳定性与隔离。** 用例、离线工具和复制上限均在测试侧。闸门使用既有 AppendEntries 头解码，轮询只等待真实阻断标记；无法取得证据即失败。P2 没有见证的请求保留在分母，复制、Apply、存储等待各自的精确耗时仍未知。P3 诊断同步运行 perf/pidstat/GDB，抓取期间开始且结束的另一请求可能错过。原始请求 19686 的栈来自 10/11，10/12 请求 29772 在 turnover 和 reconcile 两次均未确认，已有栈不能为它归因。
+
+**在 WSL 的同一 tmux 窗口依次执行。** 先用 `tmux new -s bustub-audit` 打开会话。以下函数按步骤保存完整日志和真实退出码，每个目录只供这次使用。
+
+```bash
+cd /home/qwzx/projects/bustub-20241207-2024fall
+out=$(mktemp -d "$PWD/test-results/storage-audit-XXXXXXXX")
+printf 'Logs: %s\n' "$out"
+export PYTHONDONTWRITEBYTECODE=1
+tc="$PWD/.cache/toolchains/gcc-16.2.0"
+export LD_LIBRARY_PATH="$tc/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+build="$PWD/.cache/final-acceptance/build"
+runlog() {
+  local label=$1 rc=0
+  shift
+  "$@" >"$out/$label.log" 2>&1 || rc=$?
+  printf '%s\n' "$rc" >"$out/$label.exit"
+  printf '%s exit=%s log=%s\n' "$label" "$rc" "$out/$label.log"
+  return "$rc"
+}
+```
+
+轻量自检和 P2 离线诊断仅需 Python 3.10+ 及留存的三个 JSONL 文件。每点输出逐请求见证，最后一行是该点分母。
+
+```bash
+runlog contracts python3 -B test/storage_acceptance/test_report_contracts.py -v
+hist="$PWD/test-results/storage-two-paths-20261012-203113-awGUEP"
+(
+  set -e
+  for c in 4 8; do
+    for r in 1 2 3; do
+      point="P2-c$c-r$r"
+      runlog "$point" python3 -B test/storage_acceptance/p2_publication.py "$hist/$point/$point"
+    done
+  done
+)
+```
+
+F35 和 P3 需要 Release 节点、客户端和桥接器。这个工作树核查时缺少指定 build 目录。先配置并成功构建，再逐项运行。F35 需要 38101–38103、38201–38203、38301–38303 端口空闲。
+
+```bash
+runlog configure cmake -S . -B "$build" -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_C_COMPILER="$tc/bin/gcc" -DCMAKE_CXX_COMPILER="$tc/bin/g++" &&
+runlog build cmake --build "$build" --target build-storage-e2e -j2 &&
+runlog F35 bash test/legacy_raft/e2e/raft_window_ack_failover.sh "$build" 38100 "$out/F35"
+```
+
+P3 单独占用基准端口 39100 一组。启动前核实宿主与 guest 各至少 11 GiB 空闲、Linux 可用内存至少 1 GiB。运行器使用 pidstat、gdb 及支持 cpu-clock:u 的 perf；这里指定本次找到的二进制。sudo 在 tmux 内交互授权。按 Ctrl-b d 可离开会话。
+
+```bash
+bash test/storage_acceptance/run_diagnostic.sh host-free
+df -h test-results
+export DIAG_PERF=/usr/lib/linux-tools/6.8.0-147-generic/perf
+sudo -v && runlog P3 env P3_MIN_REQUEST_ID=29772 bash test/storage_acceptance/run_diagnostic.sh P3
+```
+
+P3 的 `P3_MIN_REQUEST_ID` 仅筛选抓取候选。runner 退出后，wrapper 在 `exits.txt` 分别记录原始 runner/observer 退出码和最终阶段：`turnover_entered` 要求 `stages.jsonl` 有完整的 turnover/start，只有 prepare 或无阶段时为 `turnover_not_entered`，读取出错为 `stage_unknown`。即使 observer 提前抓满或异常退出，也按该次 runner 的最终阶段记录判定。工具预检失败、runner 尚未启动时保留 `not_started`；宿主空间查询早于诊断目录创建，失败可见外层 P3.log 和 P3.exit。
+
+observer 收到 result.json 或 stop 信号后读完逻辑历史尾部，并停止抓取。未进入周转记 `turnover_not_entered`；已进入但没有 turnover 写的逻辑 start 记 `turnover_no_logical_write`；已见逻辑 start、正常结束且无抓取记 `no_trigger`。在 profile/summary.json 中，`first_turnover_logical_request_id` 表示观察到的首个逻辑写开始，可能尚未发往节点；`first_confirmed_turnover_request_id` 仅在观察到带 committed_index 的成功 end 时记录。缺少后者时发送及提交情况仍可能未知。提前抓满、等待截止和抓取失败的状态分别为 `captured`、`wait_timeout`、`tool_error`，首个请求记录只覆盖 observer 存活期间已读取的事件。业务验收取 runner 的最终退出码。
+
 ## External diagnostics (2026-10-11)
 
 用户运行，agent 本轮没有启动用例。先审查现有调用链、报告和观察字段，再新增必要测试器验证；本节不改变业务内容、原期限、缓存或成功判据，也不新增生产 hook/API。

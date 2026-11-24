@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -79,6 +80,8 @@ auto DecodeKey(const TreeKey &key) -> MetadataKey {
   return {r.ReadU64(), r.ReadU64(), r.ReadU64()};
 }
 
+enum class ImageUse { Create, Read, Preserve };
+
 struct PageBudget {
   PageBudget(uint32_t limit, std::shared_ptr<ResourceBudget> memory)
       : limit_(limit), memory_(ResourceAccount::Create(std::move(memory))) {}
@@ -135,7 +138,7 @@ class MetadataCache {
     std::lock_guard lock(mutex_);
     return {slots_.size(), budget_->live_.load(), loads_, evictions_};
   }
-  auto NewImage() -> std::shared_ptr<PageImage>;
+  auto NewImage(ImageUse use = ImageUse::Create) -> std::shared_ptr<PageImage>;
   auto Describe(page_id_t id, std::shared_ptr<PageImage> body) -> std::shared_ptr<PageState>;
   auto Get(const std::shared_ptr<PageState> &page) -> std::shared_ptr<const PageImage>;
   void Ensure(size_t pages);
@@ -149,8 +152,9 @@ class MetadataCache {
 
  private:
   auto Reclaim() -> bool;
+  void ReportPressure(ImageUse use, bool byte_budget);
   void Track(const std::shared_ptr<PageState> &page);
-  auto LoadLocked(const std::shared_ptr<PageState> &page) -> std::shared_ptr<const PageImage>;
+  auto LoadLocked(const std::shared_ptr<PageState> &page, ImageUse use) -> std::shared_ptr<const PageImage>;
   void Unqueue(Slot &slot);
   MetadataBackend &backend_;
   IOExecutor &executor_;
@@ -167,6 +171,7 @@ class MetadataCache {
   bool closed_{false};
   size_t calls_{0}, frame_cursor_{0};
   uint64_t loads_{0}, evictions_{0};
+  std::array<uint64_t, 3> pressure_events_{};
   page_id_t head_{INVALID_PAGE_ID}, tail_{INVALID_PAGE_ID};
 };
 }  // namespace
@@ -745,7 +750,37 @@ auto MetadataCache::Reclaim() -> bool {
   }
   return finish(false);
 }
-auto MetadataCache::NewImage() -> std::shared_ptr<PageImage> {
+void MetadataCache::ReportPressure(ImageUse use, bool byte_budget) {
+  size_t pending = 0, other_nonreloadable = 0, shared_reloadable = 0, sole_reloadable = 0;
+  uint32_t live;
+  uint64_t count;
+  {
+    std::lock_guard lock(mutex_);
+    count = ++pressure_events_[static_cast<size_t>(use)];
+    if ((count & (count - 1)) != 0) return;  // First failure, then powers of two per allocation path.
+    live = budget_->live_.load();
+    for (const auto &frame : frames_) {
+      auto page = frame.lock();
+      if (!page || !page->body_) continue;
+      if (page->reloadable_) {
+        if (page->body_.use_count() == 1) ++sole_reloadable;
+        else ++shared_reloadable;
+      } else if (slots_[page->id_]->pending_ == page) {
+        ++pending;
+      } else {
+        ++other_nonreloadable;
+      }
+    }
+  }
+  // Frame ownership is sampled after the failed search. In-flight images can lack a frame.
+  const char *origin = use == ImageUse::Preserve ? "preserve_old" : (use == ImageUse::Read ? "cold_read" : "create");
+  std::fprintf(stderr, "metadata_image_pressure origin=%s admission=%s count=%llu live=%u limit=%u "
+                       "pending=%zu other_nonreloadable=%zu shared_reloadable=%zu sole_reloadable=%zu\n",
+               origin, byte_budget ? "byte_budget" : "page_limit", static_cast<unsigned long long>(count), live,
+               budget_->limit_, pending, other_nonreloadable, shared_reloadable, sole_reloadable);
+}
+
+auto MetadataCache::NewImage(ImageUse use) -> std::shared_ptr<PageImage> {
   for (;;) {
     auto live = budget_->live_.load();
     bool counted = false;
@@ -779,7 +814,10 @@ auto MetadataCache::NewImage() -> std::shared_ptr<PageImage> {
       }
       budget_->live_.fetch_sub(1);
     }
-    if (!Reclaim()) throw MetadataCommitBusy("metadata bodies held by dirty versions or readers");
+    if (!Reclaim()) {
+      ReportPressure(use, counted);
+      throw MetadataCommitBusy("metadata bodies held by dirty versions or readers");
+    }
   }
 }
 void MetadataCache::Track(const std::shared_ptr<PageState> &page) {
@@ -840,9 +878,10 @@ auto MetadataCache::Get(const std::shared_ptr<PageState> &page) -> std::shared_p
     }
   }
   auto position = LockPosition(page->id_);
-  return LoadLocked(page);
+  return LoadLocked(page, ImageUse::Read);
 }
-auto MetadataCache::LoadLocked(const std::shared_ptr<PageState> &page) -> std::shared_ptr<const PageImage> {
+auto MetadataCache::LoadLocked(const std::shared_ptr<PageState> &page, ImageUse use)
+    -> std::shared_ptr<const PageImage> {
   {
     std::lock_guard lock(mutex_);
     if (page->body_) {
@@ -851,7 +890,7 @@ auto MetadataCache::LoadLocked(const std::shared_ptr<PageState> &page) -> std::s
     }
     Require(page->reloadable_, "metadata version has no recoverable body");
   }
-  auto image = NewImage();
+  auto image = NewImage(use);
   auto preparation = PrepareMetadataPages(backend_, executor_, {{page->id_, IOOperation::Read}}, false);
   auto &batch = *preparation.batch_;
   CheckMetadataAdmission(executor_.TrySubmit(batch));
@@ -924,7 +963,7 @@ auto MetadataCache::Preserve(const std::shared_ptr<PageState> &page) -> std::sha
     std::lock_guard lock(mutex_);
     old = slots_[page->id_]->disk_.lock();
   }
-  return old && old != page ? LoadLocked(old) : nullptr;
+  return old && old != page ? LoadLocked(old, ImageUse::Preserve) : nullptr;
 }
 void MetadataCache::Overwrite(page_id_t id) {
   // Only an admitted write can invalidate the disk copy. IO is still protected
