@@ -154,7 +154,7 @@ struct Changes {
     const auto added = 32 + (value ? value->size() : 0);
     if ((old == values_.end() && values_.size() == options_.max_update_entries_) ||
         added > options_.max_update_bytes_ - (bytes_ - prior)) {
-      Fail(ObjectMappingErrorCode::ResourceUnavailable, "object update exceeds metadata budget");
+      throw ObjectMappingPlanFull("object update exceeds metadata budget");
     }
     values_.insert_or_assign(key, std::move(value));
     bytes_ = bytes_ - prior + added;

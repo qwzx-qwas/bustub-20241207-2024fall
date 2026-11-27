@@ -42,6 +42,13 @@ class ObjectMappingError : public std::runtime_error {
  private:
   ObjectMappingErrorCode code_;
 };
+/** A range plan exceeded an explicit entry/byte bound before Commit. A caller
+ * constructing an unpublished object may retry a smaller range. */
+class ObjectMappingPlanFull final : public ObjectMappingError {
+ public:
+  explicit ObjectMappingPlanFull(const char *message)
+      : ObjectMappingError(ObjectMappingErrorCode::ResourceUnavailable, message) {}
+};
 struct ObjectDataLocation {
   uint64_t offset_;                               // Data-region-relative bytes, not a device address.
   uint64_t allocation_;                           // Identity is (space, object number, allocation).

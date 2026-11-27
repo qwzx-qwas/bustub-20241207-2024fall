@@ -471,18 +471,18 @@ auto BusTubRaftStateMachine::WriteCapturedSnapshot(CapturedCheckpoint &captured,
   const auto &record = captured.record_;
   const auto index = record.point_.index_;
   const auto highwater = frozen->SealedPageCount();
-  // This lease is temporary; every successful Share below establishes an
-  // independent durable reference owned by F25's existing candidate object.
-  const auto capture = frozen->Capture(highwater, std::nullopt);
-  const auto view = storage.Objects();
+  // BuildCheckpoint sealed these objects and gave them durable references.
+  // checkpoint_build_mutex_ excludes every root replacement/retire until this
+  // synchronous export finishes; installation only swaps the active workspace.
+  // Keep logical page IDs, not a capture or a B version across export batches.
   std::vector<page_id_t> pages;
   // Enumerate mapped ranges, not every historical page ID in a sparse space.
   for (uint64_t number = 1; number <= (highwater + options.pages_per_object_ - 1) / options.pages_per_object_;
        ++number) {
     const ObjectKey source{space, number};
-    const auto size = view.Describe(source).size_;
+    const auto size = storage.Objects().Describe(source).size_;
     for (uint64_t offset = 0; offset < size;) {
-      const auto ranges = view.Resolve(source, offset, size - offset);
+      const auto ranges = storage.Objects().Resolve(source, offset, size - offset);
       if (ranges.spans_.empty()) throw std::runtime_error("checkpoint mapping made no progress");
       for (const auto &span : ranges.spans_) {
         if (!span.data_) continue;
@@ -556,7 +556,8 @@ auto BusTubRaftStateMachine::WriteCapturedSnapshot(CapturedCheckpoint &captured,
     while (end < pages.size() && static_cast<uint64_t>(pages[end]) == page + end - i &&
            static_cast<uint64_t>(pages[end]) / options.pages_per_object_ == page / options.pages_per_object_)
       ++end;
-    storage.ShareObjectRangeBatched(view, {space, 1 + page / options.pages_per_object_}, destination,
+    storage.ShareObjectRangeBatched([&storage] { return storage.Objects(); },
+                                    {space, 1 + page / options.pages_per_object_}, destination,
                                     (page % options.pages_per_object_) * BUSTUB_PAGE_SIZE, (end - i) * BUSTUB_PAGE_SIZE,
                                     header_size + i * BUSTUB_PAGE_SIZE);
     i = end;

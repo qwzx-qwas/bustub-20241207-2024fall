@@ -101,19 +101,20 @@ auto ObjectPageStorage::Create(std::shared_ptr<NodeStorage> storage, ObjectPageO
     -> std::shared_ptr<ObjectPageStorage> {
   auto impl = std::make_unique<Impl>(storage, 0, options);  // validate before allocating identity
   for (;;) {
+    ObjectSpaceCreation creation;
     try {
-      const auto creation = storage->CreateObjectSpace(storage->Objects());
-      Durable(creation.result_);
-      impl->space_ = *creation.space_;
-      break;
+      creation = storage->CreateObjectSpace(storage->Objects());
     } catch (const MetadataViewConflict &) {
-      // Background metadata work may publish between Read and Commit. No
-      // identity was allocated by this rejected attempt; recompute from B.
+      // No identity was allocated by this rejected attempt.
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      continue;
     } catch (const MetadataCommitBusy &) {
-      // A periodic B checkpoint has not admitted the identity allocation.
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      continue;
     }
+    Durable(creation.result_);  // Accepted results must never enter a retry catch.
+    impl->space_ = *creation.space_;
+    break;
   }
   ObjectTransaction tx{{},
                        {{{impl->space_, 0}, 0, Descriptor(options, 0)},
@@ -228,7 +229,8 @@ auto ObjectPageStorage::Clone(std::shared_ptr<NodeStorage> storage, const Object
       for (const auto &span : resolved.spans_) {
         if (!span.data_) continue;
         if (!capture.pages_) {
-          storage->ShareObjectRangeBatched(capture.view_, source, destination, span.offset_, span.size_, span.offset_);
+          storage->ShareObjectRangeBatched([&capture] { return capture.view_; }, source, destination, span.offset_,
+                                           span.size_, span.offset_);
           continue;
         }
         const auto first = (n - 1) * capture.options_.pages_per_object_;
@@ -244,7 +246,8 @@ auto ObjectPageStorage::Clone(std::shared_ptr<NodeStorage> storage, const Object
           const auto start = std::max(begin, span.offset_);
           const auto stop = std::min<uint64_t>((static_cast<uint64_t>(*(last - 1)) - first + 1) * BUSTUB_PAGE_SIZE,
                                                span.offset_ + span.size_);
-          storage->ShareObjectRangeBatched(capture.view_, source, destination, start, stop - start, start);
+          storage->ShareObjectRangeBatched([&capture] { return capture.view_; }, source, destination, start,
+                                           stop - start, start);
           page = last;
         }
       }

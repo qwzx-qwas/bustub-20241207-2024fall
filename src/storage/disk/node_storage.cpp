@@ -701,28 +701,33 @@ auto NodeStorage::ShareObjectRange(const ObjectMappingSnapshot &source, ObjectKe
     return result;
   });
 }
-void NodeStorage::ShareObjectRangeBatched(const ObjectMappingSnapshot &source, ObjectKey key, ObjectKey destination,
-                                          uint64_t offset, uint64_t length, uint64_t destination_offset) {
+void NodeStorage::ShareObjectRangeBatched(const std::function<ObjectMappingSnapshot()> &source, ObjectKey key,
+                                          ObjectKey destination, uint64_t offset, uint64_t length,
+                                          uint64_t destination_offset) {
   uint64_t done = 0, bound = 64U * 1024U;
   while (done < length) {
     const auto take = std::min(bound, length - done);
+    JournalResult result;
     try {
-      const auto result = ShareObjectRange(source, key, destination, offset + done, take, destination_offset + done);
-      if (result.outcome_ != JournalOutcome::Durable) {
-        if (result.error_) std::rethrow_exception(result.error_);
-        throw std::runtime_error("shared range was not durably committed");
-      }
-      done += take;
+      result = ShareObjectRange(source(), key, destination, offset + done, take, destination_offset + done);
     } catch (const MetadataViewConflict &) {
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      continue;
     } catch (const MetadataCommitBusy &) {
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    } catch (const ObjectMappingError &e) {
-      // Mapping planning rejects oversized changes before any commit. Reduce
-      // the batch only for this capacity rejection, never retry uncertain IO.
-      if (e.Code() != ObjectMappingErrorCode::ResourceUnavailable || take <= BUSTUB_PAGE_SIZE) throw;
+      continue;
+    } catch (const ObjectMappingPlanFull &) {
+      if (take <= BUSTUB_PAGE_SIZE) throw;
       bound = std::max<uint64_t>(BUSTUB_PAGE_SIZE, (take / 2 / BUSTUB_PAGE_SIZE) * BUSTUB_PAGE_SIZE);
+      continue;
     }
+    // Only pre-admission throws above may be replayed. An accepted non-Durable
+    // result is terminal, even if its error happens to have a retryable type.
+    if (result.outcome_ != JournalOutcome::Durable) {
+      if (result.error_) std::rethrow_exception(result.error_);
+      throw std::runtime_error("shared range was not durably committed");
+    }
+    done += take;
   }
 }
 auto NodeStorage::ReadObject(const ObjectMappingSnapshot &base, ObjectKey key, uint64_t offset, uint64_t length)

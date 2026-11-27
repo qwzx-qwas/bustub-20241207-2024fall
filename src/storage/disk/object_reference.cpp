@@ -178,7 +178,7 @@ void CheckOwnership(const MetadataSnapshot &base, const ProtectedRange &p, uint6
   auto cursor = p.range_.begin_;
   while (cursor < p.range_.end_) {
     if (++*lookups > limit) {
-      Fail(ObjectMappingErrorCode::ResourceUnavailable, "ownership lookup budget exhausted");
+      throw ObjectMappingPlanFull("ownership lookup budget exhausted");
     }
     const auto upper = Key(OwnedRange, p.object_, cursor);
     const auto entry = base.GetFloor(upper);
@@ -224,7 +224,7 @@ struct ObjectReferenceManager::Impl {
     for (;;) {
       const auto page = view.Resolve(object, cursor, end - cursor);
       if (page.spans_.size() > state_->options_.max_ranges_per_lease_ - protection->spans_.size()) {
-        Fail(ObjectMappingErrorCode::ResourceUnavailable, "protected read exceeds range budget");
+        throw ObjectMappingPlanFull("protected read exceeds range budget");
       }
       for (const auto &span : page.spans_) {
         protection->spans_.push_back(span);

@@ -193,6 +193,84 @@ struct MetadataVersion {
 };
 
 namespace {
+// Derived from record pages, never persisted. Only the B writer uses this index;
+// snapshots continue to own page versions, not allocation policy. A transaction
+// overlays changed pages and transfers prepared nodes only after WAL durability.
+struct RecordSpace {
+  uint32_t slots_{0}, deleted_{0}, live_bytes_{0};
+  auto Capacity() const -> int32_t {
+    return static_cast<int32_t>(BODY - RECORD_HEADER) - static_cast<int32_t>(slots_ * SLOT_BYTES + live_bytes_) -
+           (deleted_ == 0 ? static_cast<int32_t>(SLOT_BYTES) : 0);
+  }
+  auto operator==(const RecordSpace &other) const -> bool {
+    return slots_ == other.slots_ && deleted_ == other.deleted_ && live_bytes_ == other.live_bytes_;
+  }
+};
+class RecordSpaceIndex {
+ public:
+  explicit RecordSpaceIndex(std::shared_ptr<ResourceAccount> memory, RecordSpaceIndex *base = nullptr)
+      : memory_(std::move(memory)), base_(base) {}
+  auto Get(page_id_t id) const -> RecordSpace {
+    const auto found = pages_.find(id);
+    if (found != pages_.end()) return found->second.space_;
+    Require(base_ != nullptr, "record space index is missing a page");
+    return base_->Get(id);
+  }
+  auto Candidate(size_t bytes) const -> page_id_t {
+    const auto lower = std::make_pair(static_cast<int32_t>(bytes), page_id_t{0});
+    auto own = fit_.lower_bound(lower);
+    if (base_ == nullptr) return own == fit_.end() ? INVALID_PAGE_ID : own->second;
+    auto old = base_->fit_.lower_bound(lower);
+    while (old != base_->fit_.end() && pages_.count(old->second) != 0) ++old;
+    if (old == base_->fit_.end()) return own == fit_.end() ? INVALID_PAGE_ID : own->second;
+    return own == fit_.end() || *old < *own ? old->second : own->second;
+  }
+  void Set(page_id_t id, RecordSpace space) {
+    auto found = pages_.find(id);
+    if (found == pages_.end()) {
+      // Account both ordered-tree nodes, including their link/storage overhead.
+      constexpr size_t bytes =
+          sizeof(std::pair<const page_id_t, Entry>) + sizeof(std::pair<int32_t, page_id_t>) + 8 * sizeof(void *);
+      const auto progress = ProgressWork::Active();
+      if (!memory_->Reserve(bytes, progress)) throw MetadataCommitBusy("record space index budget held");
+      ResourceCharge charge(memory_, bytes, progress);
+      found = pages_.emplace(id, Entry{space, std::move(charge)}).first;
+    } else {
+      fit_.erase({found->second.space_.Capacity(), id});
+      found->second.space_ = space;
+    }
+    fit_.emplace(space.Capacity(), id);
+  }
+  void Publish() {
+    if (base_ == nullptr) return;
+    for (const auto &[id, entry] : pages_) {
+      auto old = base_->pages_.find(id);
+      if (old != base_->pages_.end()) {
+        base_->fit_.erase({old->second.space_.Capacity(), id});
+        base_->pages_.erase(old);
+      }
+    }
+    // Equal allocators: node transfer does not allocate after Durable.
+    base_->pages_.merge(pages_);
+    base_->fit_.merge(fit_);
+  }
+  void Clear() {
+    fit_.clear();
+    pages_.clear();
+  }
+  auto Memory() const -> const std::shared_ptr<ResourceAccount> & { return memory_; }
+
+ private:
+  struct Entry {
+    RecordSpace space_;
+    ResourceCharge charge_;
+  };
+  std::shared_ptr<ResourceAccount> memory_;
+  RecordSpaceIndex *base_;
+  std::map<page_id_t, Entry> pages_;
+  std::set<std::pair<int32_t, page_id_t>> fit_;
+};
+
 class MetadataPager {
  public:
   class ReadGuard {
@@ -229,8 +307,8 @@ class MetadataPager {
   };
 
   explicit MetadataPager(const MetadataVersion &view) : view_(view), call_(*view.cache_) {}
-  MetadataPager(MetadataVersion &working, uint32_t limit)
-      : view_(working), call_(*working.cache_), working_(&working), limit_(limit) {}
+  MetadataPager(MetadataVersion &working, uint32_t limit, RecordSpaceIndex *spaces = nullptr)
+      : view_(working), call_(*working.cache_), working_(&working), limit_(limit), spaces_(spaces) {}
 
   auto Image(page_id_t id) const -> std::shared_ptr<const PageImage> {
     Require(id >= 0 && static_cast<size_t>(id) < view_.pages_.size() && view_.pages_[id] != nullptr,
@@ -296,6 +374,10 @@ class MetadataPager {
     Store(header->data_.data(), 8, id);
     return true;
   }
+  auto Spaces() -> RecordSpaceIndex & { return *spaces_; }
+  void PublishSpaces() {
+    if (spaces_) spaces_->Publish();
+  }
   auto Dirty() const -> const std::map<page_id_t, std::shared_ptr<PageImage>> & { return dirty_; }
 
  private:
@@ -303,6 +385,7 @@ class MetadataPager {
   MetadataCache::Call call_;
   MetadataVersion *working_{nullptr};
   uint32_t limit_{0};
+  RecordSpaceIndex *spaces_{nullptr};
   std::map<page_id_t, std::shared_ptr<PageImage>> dirty_;
 };
 using Tree = BPlusTree<TreeKey, RID, KeyCompare, MetadataPager>;
@@ -363,9 +446,41 @@ auto ReadValue(const MetadataPager &pager, RID rid) -> std::vector<std::byte> {
   return result;
 }
 
+auto SummarizeRecords(const PageImage &page) -> RecordSpace {
+  Require(page.kind_ == PageKind::Records, "record space candidate has wrong page kind");
+  RecordSpace space{Load<uint32_t>(page.data_.data(), 4), 0, 0};
+  Require(space.slots_ <= (BODY - RECORD_HEADER) / SLOT_BYTES, "invalid metadata slot count");
+  for (uint32_t i = 0; i < space.slots_; ++i) {
+    const auto slot = ReadSlot(page.data_.data(), i);
+    if (slot.total_ == DELETED)
+      ++space.deleted_;
+    else
+      space.live_bytes_ += slot.size_;
+  }
+  Require(RECORD_HEADER + space.slots_ * SLOT_BYTES + space.live_bytes_ <= BODY, "metadata record space exceeds page");
+  return space;
+}
+
+auto OverwriteInline(MetadataPager *pager, RID rid, const std::vector<std::byte> &value) -> bool {
+  const auto page = pager->Image(rid.GetPageId());
+  Require(page->kind_ == PageKind::Records && rid.GetSlotNum() < Load<uint32_t>(page->data_.data(), 4),
+          "invalid metadata value slot");
+  const auto slot = ReadSlot(page->data_.data(), rid.GetSlotNum());
+  Require(slot.total_ != DELETED, "metadata index references a deleted value");
+  if (slot.overflow_ != INVALID_PAGE_ID || slot.total_ != value.size()) return false;
+  Require(slot.size_ == slot.total_ && slot.offset_ <= BODY && slot.size_ <= BODY - slot.offset_,
+          "invalid inline metadata value");
+  auto copy = pager->Mutable(rid.GetPageId());
+  if (!value.empty()) std::memcpy(copy->data_.data() + slot.offset_, value.data(), value.size());
+  return true;
+}
+
 void RemoveValue(MetadataPager *pager, RID rid) {
   auto page = pager->Mutable(rid.GetPageId());
   auto slot = ReadSlot(page->data_.data(), rid.GetSlotNum());
+  auto space = pager->Spaces().Get(rid.GetPageId());
+  space.live_bytes_ -= slot.size_;
+  ++space.deleted_;
   auto next = slot.overflow_;
   while (next != INVALID_PAGE_ID) {
     auto after = Load<page_id_t>(pager->Image(next)->data_.data(), 0);
@@ -378,41 +493,34 @@ void RemoveValue(MetadataPager *pager, RID rid) {
   auto count = Load<uint32_t>(page->data_.data(), 4);
   while (count > 0 && ReadSlot(page->data_.data(), count - 1).total_ == DELETED) {
     --count;
+    --space.deleted_;
   }
   Store(page->data_.data(), 4, count);
+  space.slots_ = count;
+  pager->Spaces().Set(rid.GetPageId(), space);
 }
 
 auto InsertValue(MetadataPager *pager, const std::vector<std::byte> &value) -> RID {
   // A value that cannot fit in an otherwise empty record page gets overflow.
   const size_t inline_bytes = value.size() <= BODY - RECORD_HEADER - SLOT_BYTES ? value.size() : 0;
-  auto record = Load<page_id_t>(pager->Image(HEADER_PAGE)->data_.data(), 12);
+  auto record = pager->Spaces().Candidate(inline_bytes);
   uint32_t chosen = 0;
-  while (record != INVALID_PAGE_ID) {
-    const auto holder = pager->Image(record);
-    const auto *data = holder->data_.data();
-    auto count = Load<uint32_t>(data, 4);
-    size_t used = RECORD_HEADER + count * SLOT_BYTES;
-    chosen = count;
-    for (uint32_t i = 0; i < count; i++) {
-      auto slot = ReadSlot(data, i);
-      if (slot.total_ == DELETED) {
-        chosen = i;
-      } else {
-        used += slot.size_;
-      }
-    }
-    if (used + inline_bytes + (chosen == count ? SLOT_BYTES : 0) <= BODY) {
-      break;
-    }
-    record = Load<page_id_t>(data, 0);
-  }
+  RecordSpace space;
   if (record == INVALID_PAGE_ID) {
     record = pager->Allocate(PageKind::Records);
     auto header = pager->Mutable(HEADER_PAGE);
     auto page = pager->Mutable(record);
     Store(page->data_.data(), 0, Load<page_id_t>(header->data_.data(), 12));
     Store(header->data_.data(), 12, record);
-    chosen = 0;
+  } else {
+    const auto holder = pager->Image(record);
+    space = pager->Spaces().Get(record);
+    Require(SummarizeRecords(*holder) == space && space.Capacity() >= static_cast<int32_t>(inline_bytes),
+            "record space index disagrees with candidate page");
+    chosen = space.slots_;
+    for (uint32_t i = 0; i < space.slots_; ++i) {
+      if (ReadSlot(holder->data_.data(), i).total_ == DELETED) chosen = i;
+    }
   }
   auto page = pager->Mutable(record);
   auto previous = page->data_;
@@ -452,6 +560,12 @@ auto InsertValue(MetadataPager *pager, const std::vector<std::byte> &value) -> R
   WriteSlot(
       page->data_.data(), chosen,
       {static_cast<uint32_t>(end), static_cast<uint32_t>(inline_bytes), overflow, static_cast<uint32_t>(value.size())});
+  if (chosen == space.slots_)
+    ++space.slots_;
+  else
+    --space.deleted_;
+  space.live_bytes_ += inline_bytes;
+  pager->Spaces().Set(record, space);
   return {record, chosen};
 }
 
@@ -1262,7 +1376,7 @@ auto Prepare(const MetadataVersion *base, const MetadataVersion &working, const 
 
 // Validate references before exposing recovered state, so a damaged graph cannot
 // turn a production lookup into an unbounded traversal.
-void Validate(const MetadataVersion &version, const MetadataOptions &options) {
+void Validate(const MetadataVersion &version, const MetadataOptions &options, RecordSpaceIndex &spaces) {
   KeyCompare compare;
   MetadataPager pager(version);
   Require(!version.pages_.empty() && pager.Image(0)->kind_ == PageKind::Root, "missing metadata root");
@@ -1283,6 +1397,7 @@ void Validate(const MetadataVersion &version, const MetadataOptions &options) {
   while (records != INVALID_PAGE_ID) {
     visit(records, PageKind::Records);
     const auto records_holder = pager.Image(records);
+    spaces.Set(records, SummarizeRecords(*records_holder));
     const auto *data = records_holder->data_.data();
     auto count = Load<uint32_t>(data, 4);
     for (uint32_t i = 0; i < count; i++) {
@@ -1364,7 +1479,8 @@ struct MetadataEngine::Impl {
         page_writer_(backend_, executor_),
         journal_(bootstrap, identity, journal_options),
         options_(options),
-        cache_(std::make_shared<MetadataCache>(backend_, executor_, options)) {
+        cache_(std::make_shared<MetadataCache>(backend_, executor_, options)),
+        record_space_(ResourceAccount::Create(options.memory_budget_)) {
     completion_units_ = 1 + (std::min(options.max_batch_bytes_, journal_options.max_batch_bytes_) +
                              uint64_t{journal_options.max_records_per_batch_} * 16 + journal_options.unit_bytes_ - 85) /
                                 (journal_options.unit_bytes_ - 84);
@@ -1547,6 +1663,7 @@ struct MetadataEngine::Impl {
     }
     {
       std::lock_guard<std::mutex> lock(view_mutex_);
+      pager->PublishSpaces();
       published_ = std::move(next);
       lsn_ = result.begin_;
       ready_ = true;
@@ -1566,6 +1683,7 @@ struct MetadataEngine::Impl {
   JournalService journal_;
   MetadataOptions options_;
   std::shared_ptr<MetadataCache> cache_;
+  RecordSpaceIndex record_space_;
   std::mutex writer_mutex_;
   std::mutex writeback_mutex_;
   mutable std::mutex view_mutex_;
@@ -1684,7 +1802,7 @@ void MetadataEngine::Open() {
       s.journal_.Open([&](uint64_t lsn, const JournalRecords &records) { s.Replay(lsn, records); });
     }
     Require(s.published_ != nullptr, "Journal has no committed metadata format");
-    Validate(*s.published_, s.options_);
+    Validate(*s.published_, s.options_, s.record_space_);
     // Reconstruct only the FINAL live payload directory after all metadata redo.
     // A completion in the suffix may have removed a checkpoint's old reference.
     auto recovered = std::make_shared<MetadataVersion>(*s.published_);
@@ -1727,6 +1845,7 @@ void MetadataEngine::Open() {
     s.cache_->Close();
     s.journal_.Close();
     s.published_.reset();
+    s.record_space_.Clear();
     throw;
   }
 }
@@ -1809,12 +1928,14 @@ auto MetadataEngine::Commit(const MetadataSnapshot &base, const std::vector<Meta
     }
   }
   CheckBatch(updates);
-  MetadataPager pager(*next, s.options_.page_limit_);
+  RecordSpaceIndex delta(s.record_space_.Memory(), &s.record_space_);
+  MetadataPager pager(*next, s.options_.page_limit_, &delta);
   auto tree = TreeFor(&pager);
   for (const auto &mutation : updates) {
     auto key = EncodeKey(mutation.key_);
     std::vector<RID> old;
     if (tree.GetValue(key, &old)) {
+      if (mutation.value_ && OverwriteInline(&pager, old.front(), *mutation.value_)) continue;
       tree.Remove(key);
       RemoveValue(&pager, old.front());
     }
@@ -1984,6 +2105,7 @@ void MetadataEngine::Close() {
   }
   impl_->cache_->Close();
   impl_->journal_.Close();
+  impl_->record_space_.Clear();
   impl_->started_ = true;
 }
 }  // namespace bustub

@@ -468,7 +468,8 @@ void ObjectSnapshotStore::FinishDelta() {
                     {}});
   for (const auto &part : delta.parts_) {
     const auto object = part.reuse_ ? delta.base_object_ : delta.scratch_;
-    storage_->storage_->ShareObjectRangeBatched(storage_->storage_->Objects(), storage_->Key(object),
+    const auto source = storage_->storage_->Objects();
+    storage_->storage_->ShareObjectRangeBatched([&source] { return source; }, storage_->Key(object),
                                                 storage_->Key(d.body_.object_), part.source_, part.size_, part.offset_);
   }
   const auto input = Source(d.body_);

@@ -134,9 +134,11 @@ class NodeStorage {
                         uint64_t length, uint64_t destination_offset) -> JournalResult;
   auto ReclaimObject(const ObjectMappingSnapshot &base, ObjectKey key, uint64_t allocation) -> ObjectReclaimResult;
   /** Construct an unpublished immutable range using bounded commits. May have
-   * committed a prefix on failure; caller owns cancellation of its candidate. */
-  void ShareObjectRangeBatched(const ObjectMappingSnapshot &source, ObjectKey key, ObjectKey destination,
-                               uint64_t offset, uint64_t length, uint64_t destination_offset);
+   * committed a prefix on failure; caller owns cancellation of its candidate.
+   * Obtain a view for each attempt. A fixed capture returns its protected old
+   * view; a sealed source may return Objects() while its owner excludes retire. */
+  void ShareObjectRangeBatched(const std::function<ObjectMappingSnapshot()> &source, ObjectKey key,
+                               ObjectKey destination, uint64_t offset, uint64_t length, uint64_t destination_offset);
   auto ReadObject(const ObjectMappingSnapshot &base, ObjectKey key, uint64_t offset, uint64_t length) -> ObjectRead;
   auto ReadObjectInto(const ObjectMappingSnapshot &base, ObjectKey key, uint64_t offset, uint64_t length,
                       ObjectReadTarget target) -> ObjectRead;
