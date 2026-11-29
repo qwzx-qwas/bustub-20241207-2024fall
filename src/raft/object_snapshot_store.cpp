@@ -5,6 +5,9 @@
 #include "common/byte_codec.h"
 #include "recovery/page_snapshot.h"
 namespace bustub {
+auto ObjectSnapshotStore::HasCandidateBudget() const noexcept -> bool { return storage_->HasCandidateBudget(); }
+void ObjectSnapshotStore::SetSnapshotQuotaDeferred(bool deferred) noexcept { storage_->SetSnapshotQuotaDeferred(deferred); }
+auto ObjectSnapshotStore::SnapshotQuotaDeferred() const noexcept -> bool { return storage_->SnapshotQuotaDeferred(); }
 void ObjectSnapshotStore::EnterDraining() { storage_->EnterDraining(); }
 void ObjectSnapshotStore::LeaveDraining() { storage_->LeaveDraining(); }
 

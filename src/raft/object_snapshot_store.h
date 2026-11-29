@@ -6,6 +6,9 @@ namespace bustub {
 class ObjectSnapshotStore {
  public:
   explicit ObjectSnapshotStore(std::shared_ptr<RaftObjectStorage> storage);
+  auto HasCandidateBudget() const noexcept -> bool;
+  void SetSnapshotQuotaDeferred(bool deferred) noexcept;
+  auto SnapshotQuotaDeferred() const noexcept -> bool;
   void EnterDraining();
   void LeaveDraining();
   auto Latest() const -> std::optional<RaftSnapshot>;

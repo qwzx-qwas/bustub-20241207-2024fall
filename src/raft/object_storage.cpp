@@ -174,6 +174,11 @@ void RaftObjectStorage::Commit(ObjectTransaction transaction) {
     std::rethrow_exception(error);
   }
 }
+auto RaftObjectStorage::HasCandidateBudget() const noexcept -> bool {
+  return owned_objects_.load() < options_.max_owned_objects_;
+}
+void RaftObjectStorage::SetSnapshotQuotaDeferred(bool deferred) noexcept { snapshot_quota_deferred_.store(deferred); }
+auto RaftObjectStorage::SnapshotQuotaDeferred() const noexcept -> bool { return snapshot_quota_deferred_.load(); }
 void RaftObjectStorage::EnterDraining() { draining_depth_.fetch_add(1); }
 void RaftObjectStorage::LeaveDraining() {
   const auto depth = draining_depth_.fetch_sub(1);
@@ -273,7 +278,7 @@ auto RaftObjectStorage::Candidate(uint64_t kind, bool cancel_on_drain) -> uint64
     throw std::runtime_error("Raft object identities exhausted");
   }
   if (owned_objects_ >= options_.max_owned_objects_) {
-    throw MetadataCommitBusy("Raft object ownership budget occupied; maintenance or retention must make progress");
+    throw ObjectOwnershipQuotaBusy("Raft object ownership budget occupied; maintenance or retention must make progress");
   }
   const auto id = next_object_;
   ObjectTransaction transaction{{{ObjectOperation::Create, Key(id), 0, ObjectSizeMode::Variable, {}}},
@@ -342,7 +347,8 @@ auto RaftObjectStorage::Candidate(uint64_t kind, bool cancel_on_drain) -> uint64
 }
 auto RaftObjectStorage::TryCandidate(uint64_t kind) -> std::optional<uint64_t> {
   std::unique_lock lock(allocation_mutex_, std::try_to_lock);
-  if (!lock.owns_lock() || IsDraining() || owned_objects_ >= options_.max_owned_objects_) return std::nullopt;
+  if (!lock.owns_lock() || IsDraining() || (kind == 1 && SnapshotQuotaDeferred()) || !HasCandidateBudget())
+    return std::nullopt;
   if (next_object_ == UINT64_MAX) throw std::runtime_error("Raft object identities exhausted");
   const auto id = next_object_;
   const auto sub = TryCommitDetailed({{{ObjectOperation::Create, Key(id), 0, ObjectSizeMode::Variable, {}}},

@@ -270,8 +270,10 @@ void ObjectLogStore::Replace(uint64_t from, const std::vector<ReplicatedLogEntry
   // Preflight happens before ANY candidate body is written.
   const auto candidates =
       static_cast<size_t>(std::count_if(pending.begin(), pending.end(), [](const auto &p) { return p.candidate_; }));
-  if (candidates > storage_->options_.max_owned_objects_ - storage_->owned_objects_.load()) {
-    throw std::invalid_argument("Raft candidate ownership budget exceeded");
+  const auto owned = storage_->owned_objects_.load();
+  if (candidates != 0 && (owned >= storage_->options_.max_owned_objects_ ||
+                          candidates > storage_->options_.max_owned_objects_ - owned)) {
+    throw ObjectOwnershipQuotaBusy("Raft candidate ownership budget exceeded");
   }
   storage_->Check(Controls(segments, next.size(), base_, base_term_));
   std::map<uint64_t, uint64_t> allocated;
@@ -318,6 +320,9 @@ void ObjectLogStore::ResetRelocationBackoff() {
   relocation_retry_after_ = {};
 }
 auto ObjectLogStore::PlanCleaning() -> std::unique_ptr<Cleaning> {
+  // Reserve released ownership for the deferred snapshot. Maintain still runs
+  // existing jobs (including Retire) and cheap dead-span unmapping.
+  if (storage_->SnapshotQuotaDeferred()) return {};
   // Called under the log mutex; only metadata inspection/preflight, no body IO.
   const auto reset_epoch = storage_->relocation_reset_epoch_.load(std::memory_order_acquire);
   if (relocation_reset_epoch_ != reset_epoch) {

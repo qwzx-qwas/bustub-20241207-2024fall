@@ -18,6 +18,7 @@
 #include <type_traits>
 #include <utility>
 
+#include "raft/object_storage.h"
 #include "snapshot_tasks.h"
 #include "storage/disk/node_storage.h"
 
@@ -181,6 +182,7 @@ void RaftNode::Poll() {
 }
 
 void RaftNode::Drain() {
+  ClearSnapshotQuotaDeferred();
   struct StorageDrainingGuard {
     SnapshotStore *store_;
     explicit StorageDrainingGuard(SnapshotStore *store) : store_(store) {
@@ -362,6 +364,7 @@ auto RaftNode::PersistHardState(uint64_t term, std::optional<NodeId> voted_for, 
 }
 
 void RaftNode::FailStop() {
+  ClearSnapshotQuotaDeferred();
   role_ = RaftRole::STOPPED;
   leader_id_.reset();
   leader_barrier_index_ = 0;
@@ -481,6 +484,7 @@ auto RaftNode::StartElection() -> Operation {
   co_await CancelIncomingDelta();
   snapshot_request_floor_ = 0;
   incoming_encoding_.reset();
+  ClearSnapshotQuotaDeferred();
   role_ = RaftRole::TERM_PERSISTING;
   const auto new_term = hard_state_.current_term_ + 1;
   co_await PersistHardState(new_term, config_.node_id_, hard_state_.commit_index_);
@@ -541,6 +545,7 @@ auto RaftNode::ObserveHigherTerm(uint64_t term) -> Operation {
   co_await CancelIncomingDelta();
   snapshot_request_floor_ = 0;
   incoming_encoding_.reset();
+  ClearSnapshotQuotaDeferred();
   role_ = RaftRole::TERM_PERSISTING;
   leader_id_.reset();
   leader_barrier_index_ = 0;
@@ -644,6 +649,7 @@ auto RaftNode::Handle(NodeId from, const AppendEntriesRequest &request) -> Opera
     co_return;
   }
   if (role_ != RaftRole::FOLLOWER) {
+    ClearSnapshotQuotaDeferred();
     role_ = RaftRole::FOLLOWER;
     leader_barrier_index_ = 0;
     pending_read_indexes_.clear();
@@ -779,6 +785,7 @@ auto RaftNode::Handle(NodeId from, const SnapshotOfferRequest &request) -> Opera
   if (request.term_ > hard_state_.current_term_) co_await ObserveHigherTerm(request.term_);
   auto status = SnapshotOfferStatus::Unsupported;
   if (request.term_ == hard_state_.current_term_ && request.leader_id_ == from && snapshot_store_) {
+    ClearSnapshotQuotaDeferred();
     role_ = RaftRole::FOLLOWER;
     leader_barrier_index_ = 0;
     leader_id_ = from;
@@ -867,6 +874,7 @@ auto RaftNode::Handle(NodeId from, const InstallSnapshotRequest &request) -> Ope
     co_return;
   }
   if (role_ != RaftRole::FOLLOWER) {
+    ClearSnapshotQuotaDeferred();
     role_ = RaftRole::FOLLOWER;
     leader_barrier_index_ = 0;
   }
@@ -1027,6 +1035,7 @@ auto RaftNode::Handle(NodeId from, const InstallSnapshotRequest &request) -> Ope
     incoming_delta_.reset();
     last_applied_ = staged->last_included_index_;
     published_applied_index_ = staged->last_included_index_;
+    ClearSnapshotQuotaDeferred();
     co_await UpdateLogTip();
     co_await ApplyCommitted();
   } catch (...) {
@@ -1150,8 +1159,17 @@ void RaftNode::CancelReadIndex(uint64_t context) {
   completed_read_indexes_.erase(context);
 }
 
+auto RaftNode::SnapshotCandidateBudgetAvailable() const noexcept -> bool {
+  return !snapshot_store_ || snapshot_store_->HasCandidateBudget();
+}
+void RaftNode::ClearSnapshotQuotaDeferred() noexcept {
+  snapshot_quota_deferred_ = false;
+  if (snapshot_store_) snapshot_store_->SetSnapshotQuotaDeferred(false);
+}
+
 auto RaftNode::CreateSnapshot() -> bool {
   if (Busy() || snapshot_building_) return false;
+  if (SnapshotCandidateBudgetAvailable()) ClearSnapshotQuotaDeferred();
   snapshot_building_ = true;
   Start(RunSnapshot());
   return true;
@@ -1226,6 +1244,14 @@ auto RaftNode::RunSnapshot() -> Operation {
         true);
     co_await FinishSnapshotPublication();
     snapshot_building_ = false;
+  } catch (const ObjectOwnershipQuotaBusy &) {
+    snapshot_quota_deferred_ = true;
+    snapshot_store_->SetSnapshotQuotaDeferred(true);
+    snapshot_building_ = false;
+    state_machine_->SetRaftSnapshotProgress(SnapshotPhase::None, 0);
+    // Drain may have started while PrepareCapture was awaiting storage.
+    if (draining_ || role_ != RaftRole::LEADER) ClearSnapshotQuotaDeferred();
+    co_return;
   } catch (const ObjectRetryCancelled &) {
     snapshot_building_ = false;
     state_machine_->SetRaftSnapshotProgress(SnapshotPhase::None, 0);
@@ -1278,6 +1304,7 @@ auto RaftNode::FinishSnapshotCapture() -> Operation {
   snapshot_building_ = false;
 }
 auto RaftNode::FinishSnapshotPublication() -> Operation {
+  ClearSnapshotQuotaDeferred();
   const auto recovery_base = co_await Slow([&] { return snapshot_store_->OldestRetained(); });
   if (!recovery_base.has_value()) {
     throw std::runtime_error("published Raft snapshot has no recovery base");

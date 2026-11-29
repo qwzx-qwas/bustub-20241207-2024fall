@@ -96,6 +96,9 @@ class SnapshotStore {
       -> std::unique_ptr<SnapshotStore>;
 
   static auto OpenObjects(std::shared_ptr<RaftObjectStorage> storage) -> std::unique_ptr<SnapshotStore>;
+  auto HasCandidateBudget() const noexcept -> bool;
+  void SetSnapshotQuotaDeferred(bool deferred) noexcept;
+  auto SnapshotQuotaDeferred() const noexcept -> bool;
   void EnterDraining();
   void LeaveDraining();
   auto Capture(uint64_t index, uint64_t term, RaftStateMachine &machine) -> RaftSnapshot;

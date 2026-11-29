@@ -93,6 +93,10 @@ class RaftObjectStorageTestPeer {
   static auto CandidateFullRetries(RaftObjectStorage &store) -> size_t {
     return store.candidate_full_retries_.load();
   }
+  static void QuotaLimit(RaftObjectStorage &store, size_t limit) { store.options_.max_owned_objects_ = limit; }
+  static void AppendBody(RaftObjectStorage &store, uint64_t object, size_t bytes) {
+    store.Append(object, std::vector<std::byte>(bytes, std::byte{7}));
+  }
   static auto Owned(RaftObjectStorage &store) -> size_t { return store.owned_objects_.load(); }
   static auto DeferredCount(RaftObjectStorage &store) -> size_t { return store.DeferredCount(); }
   static auto LogTurn(RaftObjectStorage &store) -> bool { return store.log_turn_; }
@@ -176,6 +180,18 @@ class DistributedNodeTestPeer {
     std::lock_guard lock(node.mutex_);
     const auto snapshot = node.raft_node_->LatestSnapshot();
     return !node.raft_node_->SnapshotInProgress() && snapshot && snapshot->last_included_index_ >= index;
+  }
+  static auto QuotaDeferred(DistributedNode &node) -> bool {
+    std::lock_guard lock(node.mutex_);
+    return node.raft_node_->SnapshotQuotaDeferred();
+  }
+  static auto SnapshotDraining(DistributedNode &node) -> bool {
+    std::lock_guard lock(node.mutex_);
+    return node.snapshot_draining_;
+  }
+  static void SnapshotThreshold(DistributedNode &node, uint64_t threshold) {
+    std::lock_guard lock(node.mutex_);
+    node.config_.snapshot_threshold_entries_ = threshold;
   }
   static auto SnapshotBuilding(DistributedNode &node) -> bool {
     std::lock_guard lock(node.mutex_);
@@ -2311,6 +2327,206 @@ TEST(FinalPerformanceTest, R1LayoutRejectedMaintenanceKeepsClientWritesAvailable
   peer3->Stop();
 }
 
+TEST(FinalPerformanceTest, R2OwnershipQuotaAndPristineTailWithoutUnderflow) {
+  RetirementFixture f;
+  f.config.deployment_.raft_.max_owned_objects_ = 2;
+  f.config.deployment_.raft_.segment_bytes_ = 4096;
+  f.config.deployment_.raft_.io_chunk_bytes_ = 4096;
+  auto storage = OpenStorage(f);
+  auto objects = RaftObjectStorage::Create(storage, f.config.deployment_.space_, f.config.deployment_.raft_);
+  ObjectLogStore log(objects, 0, std::make_shared<std::mutex>());
+  log.Replace(1, {{1, 1, 1, EntryType::NOOP, {}}});
+  RaftObjectStorageTestPeer::Candidate(*objects);
+  for (const size_t limit : {2, 1}) {
+    SCOPED_TRACE(limit);  // Equal and already over budget: subtraction must never wrap.
+    RaftObjectStorageTestPeer::QuotaLimit(*objects, limit);
+    EXPECT_FALSE(objects->HasCandidateBudget());
+    EXPECT_THROW(RaftObjectStorageTestPeer::Candidate(*objects), ObjectOwnershipQuotaBusy);
+    const auto next = RaftObjectStorageTestPeer::NextObject(*objects);
+    const auto index = log.Last() + 1;
+    EXPECT_NO_THROW(log.Replace(index, {{1, index, 1, EntryType::NOOP, {}}}));
+    EXPECT_EQ(RaftObjectStorageTestPeer::NextObject(*objects), next);
+    const auto before = ObjectLogStoreTestPeer::ReadAll(log);
+    EXPECT_THROW(log.Replace(index + 1, {{1, index + 1, 1, EntryType::KV_COMMAND,
+                                          std::vector<std::byte>(4096, std::byte{1})}}), ObjectOwnershipQuotaBusy);
+    EXPECT_EQ(ObjectLogStoreTestPeer::ReadAll(log), before);
+    EXPECT_EQ(RaftObjectStorageTestPeer::NextObject(*objects), next);
+  }
+  storage->Close();
+}
+
+TEST(FinalPerformanceTest, R2DeferredQuotaReclaimsAndReservesBudgetFromRelocation) {
+  RetirementFixture f;
+  const auto space = f.config.deployment_.space_;
+  const auto unit = f.config.deployment_.storage_.objects_->allocator_.allocation_bytes_;
+  f.config.deployment_.raft_.max_owned_objects_ = 4;
+  f.config.deployment_.raft_.io_chunk_bytes_ = unit;
+  auto storage = OpenStorage(f);
+  auto objects = RaftObjectStorage::Create(storage, space, f.config.deployment_.raft_);
+  auto log_store = LogStore::OpenObjects(objects, 0, 0, 0);
+  auto log = RaftObjectStorageTestPeer::Log(*objects);
+  ASSERT_TRUE(log);
+  for (uint64_t i = 1; i <= 3; ++i) {
+    std::vector<ReplicatedLogEntry> entries{{1, i, 1, EntryType::KV_COMMAND, std::vector<std::byte>(100, std::byte{3})}};
+    if (i < 3) entries.push_back({1, i + 1, 1, EntryType::NOOP, {}});
+    log->Replace(i, entries);
+  }
+  const auto dead = RaftObjectStorageTestPeer::Candidate(*objects);
+  RaftObjectStorageTestPeer::AppendBody(*objects, dead, 3 * unit);
+  // Queue a real deferred retirement while shutdown admission is closed, then
+  // reopen it before exercising the independent snapshot quota state.
+  objects->EnterDraining();
+  RaftObjectStorageTestPeer::Retire(*objects, dead);
+  objects->LeaveDraining();
+  objects->SetSnapshotQuotaDeferred(true);
+  ASSERT_FALSE(objects->IsDraining());
+  ASSERT_EQ(RaftObjectStorageTestPeer::DeferredCount(*objects), 1);
+  ASSERT_FALSE(objects->HasCandidateBudget());
+  const auto next = RaftObjectStorageTestPeer::NextObject(*objects);
+  ASSERT_EQ(CollectRemoved(*objects, 1), 1);
+  ExpectRemoved(*storage, space, dead);
+  EXPECT_EQ(RaftObjectStorageTestPeer::DeferredCount(*objects), 0);
+  ASSERT_TRUE(objects->HasCandidateBudget());
+  EXPECT_FALSE(RaftObjectStorageTestPeer::TryCandidate(*objects));
+  for (int step = 0; step < 20; ++step) objects->Collect(1);
+  EXPECT_FALSE(ObjectLogStoreTestPeer::Active(*log));
+  EXPECT_EQ(RaftObjectStorageTestPeer::NextObject(*objects), next);
+  // Dead spans have been unmapped even while deferred; a real relocation is
+  // now eligible, proving the preceding lack of jobs was the quota gate.
+  objects->SetSnapshotQuotaDeferred(false);
+  ASSERT_TRUE(log->Maintain());
+  ASSERT_TRUE(ObjectLogStoreTestPeer::Active(*log));
+  ASSERT_TRUE(log->Maintain());  // Read.
+  ASSERT_TRUE(log->Maintain());  // Create with the released ownership slot.
+  const auto entries = ObjectLogStoreTestPeer::ReadAll(*log);
+  const auto index = log->Last() + 1;
+  log->Replace(index, {{1, index, 1, EntryType::NOOP, {}}});  // Invalidate existing job.
+  objects->SetSnapshotQuotaDeferred(true);
+  ASSERT_TRUE(log->Maintain());  // Existing Step::Retire must still progress.
+  EXPECT_FALSE(ObjectLogStoreTestPeer::Active(*log));
+  EXPECT_EQ(CollectRemoved(*objects, 1), 1);
+  EXPECT_TRUE(objects->HasCandidateBudget());
+  const auto after = ObjectLogStoreTestPeer::ReadAll(*log);
+  EXPECT_TRUE(std::equal(entries.begin(), entries.end(), after.begin()));
+  storage->Close();
+}
+
+TEST(FinalPerformanceTest, R2DistributedQuotaDefersWritesResumeSnapshotAndRestartClears) {
+  auto port = []() -> uint16_t {
+    const int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) throw std::runtime_error("socket");
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) != 0) {
+      close(fd);
+      throw std::runtime_error("bind");
+    }
+    socklen_t size = sizeof(address);
+    if (getsockname(fd, reinterpret_cast<sockaddr *>(&address), &size) != 0) {
+      close(fd);
+      throw std::runtime_error("getsockname");
+    }
+    close(fd);
+    return ntohs(address.sin_port);
+  };
+  RetirementFixture f;
+  const auto space = f.config.deployment_.space_;
+  f.config.deployment_.raft_.max_owned_objects_ = 2;
+  {
+    auto storage = OpenStorage(f);
+    RaftObjectStorage::Create(storage, space, f.config.deployment_.raft_);
+    storage->Close();
+  }
+  const std::array<uint16_t, 3> raft_ports{port(), port(), port()};
+  const std::array<uint16_t, 3> client_ports{port(), port(), port()};
+  auto config = [&](NodeId id) {
+    auto cfg = RetirementNodeConfig(f);
+    cfg.node_id_ = id;
+    cfg.group_id_ = "r2-quota";
+    cfg.data_directory_ = f.root / ("member-" + std::to_string(id));
+    cfg.raft_listen_ = {"127.0.0.1", raft_ports[id - 1]};
+    cfg.client_listen_ = {"127.0.0.1", client_ports[id - 1]};
+    cfg.peers_.clear();
+    for (NodeId peer = 1; peer <= 3; ++peer)
+      if (peer != id) cfg.peers_[peer] = {{"127.0.0.1", raft_ports[peer - 1]}, {"127.0.0.1", client_ports[peer - 1]}};
+    cfg.tick_interval_ms_ = 5;
+    cfg.heartbeat_interval_ms_ = 25;
+    cfg.election_timeout_min_ms_ = id == 1 ? 80 : 600;
+    cfg.election_timeout_max_ms_ = id == 1 ? 140 : 900;
+    if (id != 1) cfg.object_storage_.reset();
+    if (id == 1) cfg.snapshot_threshold_entries_ = 2;
+    return cfg;
+  };
+  auto node = DistributedNode::Open(config(1));
+  auto peer2 = DistributedNode::Open(config(2));
+  auto peer3 = DistributedNode::Open(config(3));
+  auto storage = DistributedNodeTestPeer::Storage(*node);
+  auto objects = DistributedNodeTestPeer::Objects(*node);
+  const auto filler = RaftObjectStorageTestPeer::Candidate(*objects);
+  RaftObjectStorageTestPeer::AppendBody(*objects, filler, 8192);
+  peer2->Start();
+  peer3->Start();
+  node->Start();
+  ASSERT_TRUE(AwaitRetirement([&] { return node->HandleRequest(ClientStatusRequestV1{1}).leader_ready_; }));
+  storage->SetStoreMaintenance({});
+  ASSERT_EQ(node->HandleRequest(ClientWriteRequestV1{93, 1, "CREATE TABLE r2(id int PRIMARY KEY);"}).status_,
+            ClientResponseStatus::COMMITTED);
+  ASSERT_TRUE(AwaitRetirement([&] { return DistributedNodeTestPeer::QuotaDeferred(*node); }));
+  EXPECT_TRUE(objects->SnapshotQuotaDeferred());
+  EXPECT_FALSE(objects->IsDraining());
+  EXPECT_FALSE(objects->HasCandidateBudget());
+  EXPECT_FALSE(DistributedNodeTestPeer::SnapshotBuilding(*node));
+  EXPECT_FALSE(DistributedNodeTestPeer::SnapshotDraining(*node));
+  EXPECT_FALSE(DistributedNodeTestPeer::ProtocolStopped(*node));
+  ASSERT_EQ(node->HandleRequest(ClientWriteRequestV1{93, 2, "INSERT INTO r2 VALUES (1);"}).status_,
+            ClientResponseStatus::COMMITTED);
+  EXPECT_EQ(node->HandleRequest(ClientStatusRequestV1{1, true}).status_, ClientResponseStatus::OK);
+  EXPECT_FALSE(DistributedNodeTestPeer::FatalError(*node));
+  EXPECT_TRUE(DistributedNodeTestPeer::QuotaDeferred(*node));
+  {
+    // Keep the protocol from observing the free slot until we verify that
+    // optional maintenance cannot take it away from the deferred snapshot.
+    auto lock = DistributedNodeTestPeer::LockIdle(*node);
+    RaftObjectStorageTestPeer::Retire(*objects, filler);
+    ASSERT_EQ(CollectRemoved(*objects, 1), 1);
+    ExpectRemoved(*storage, space, filler);
+    ASSERT_TRUE(objects->HasCandidateBudget());
+    EXPECT_FALSE(RaftObjectStorageTestPeer::TryCandidate(*objects));
+    const auto next = RaftObjectStorageTestPeer::NextObject(*objects);
+    for (int turn = 0; turn < 10; ++turn) objects->Collect(1);
+    EXPECT_EQ(RaftObjectStorageTestPeer::NextObject(*objects), next);
+  }
+  // No explicit CreateSnapshot call: the normal threshold path must retry.
+  ASSERT_TRUE(AwaitRetirement([&] { return DistributedNodeTestPeer::SnapshotFinished(*node, 3); }));
+  EXPECT_FALSE(DistributedNodeTestPeer::QuotaDeferred(*node));
+  EXPECT_FALSE(objects->SnapshotQuotaDeferred());
+  // The published boundary retired the old log segment; reclaim it before
+  // the next foreground append needs a new segment.
+  ASSERT_EQ(CollectRemoved(*objects, 1), 1);
+  ASSERT_EQ(node->HandleRequest(ClientWriteRequestV1{93, 3, "INSERT INTO r2 VALUES (2);"}).status_,
+            ClientResponseStatus::COMMITTED);
+  ASSERT_EQ(node->HandleRequest(ClientWriteRequestV1{93, 4, "INSERT INTO r2 VALUES (3);"}).status_,
+            ClientResponseStatus::COMMITTED);
+  ASSERT_TRUE(AwaitRetirement([&] { return DistributedNodeTestPeer::QuotaDeferred(*node); }));
+  node->Stop();
+  EXPECT_FALSE(DistributedNodeTestPeer::QuotaDeferred(*node));
+  EXPECT_FALSE(objects->SnapshotQuotaDeferred());
+  // Keep the unchanged full quota from immediately causing a new deferral;
+  // this checks the actual same-instance lifecycle rather than a fresh open.
+  DistributedNodeTestPeer::SnapshotThreshold(*node, 10000);
+  node->Start();
+  EXPECT_FALSE(DistributedNodeTestPeer::QuotaDeferred(*node));
+  EXPECT_FALSE(objects->SnapshotQuotaDeferred());
+  EXPECT_FALSE(DistributedNodeTestPeer::SnapshotDraining(*node));
+  ASSERT_EQ(node->HandleRequest(ClientWriteRequestV1{93, 5, "INSERT INTO r2 VALUES (4);"}).status_,
+            ClientResponseStatus::COMMITTED);
+  EXPECT_FALSE(DistributedNodeTestPeer::FatalError(*node));
+  node->Stop();
+  peer2->Stop();
+  peer3->Stop();
+}
+
 TEST(FinalPerformanceTest, RetirementCancelAcceptedBeforeJournalThenDraining) {
   for (bool built : {false, true}) {
     SCOPED_TRACE(built);
@@ -2407,7 +2623,7 @@ TEST(FinalPerformanceTest, RetirementTinyBudgetStopStartRestoresBackgroundProgre
     EXPECT_EQ(objects->Collect(0), 0);
     storage->SetStoreMaintenance({});
   }
-  EXPECT_THROW(snapshots.PrepareCapture(1, 3, machine), MetadataCommitBusy);
+  EXPECT_THROW(snapshots.PrepareCapture(1, 3, machine), ObjectOwnershipQuotaBusy);
   // Repeated shutdown does not add depth. Start must release exactly one owner.
   node->Stop();
   node->Stop();
@@ -2492,7 +2708,7 @@ TEST(FinalPerformanceTest, RetirementOpenRecoversDeferredCandidatesAndExactBudge
   auto objects = RaftObjectStorage::Create(storage, space, f.config.deployment_.raft_);
   std::vector<uint64_t> candidates;
   for (size_t i = 0; i < 2; ++i) candidates.push_back(RaftObjectStorageTestPeer::Candidate(*objects));
-  EXPECT_THROW(RaftObjectStorageTestPeer::Candidate(*objects), MetadataCommitBusy);
+  EXPECT_THROW(RaftObjectStorageTestPeer::Candidate(*objects), ObjectOwnershipQuotaBusy);
   objects->EnterDraining();
   for (auto object : candidates) RaftObjectStorageTestPeer::Retire(*objects, object);
   objects.reset();  // No same-instance Start or in-memory deferred queue survives.
@@ -2504,7 +2720,7 @@ TEST(FinalPerformanceTest, RetirementOpenRecoversDeferredCandidatesAndExactBudge
   for (auto object : candidates) ExpectRemoved(*storage, space, object);
   EXPECT_EQ(RaftObjectStorageTestPeer::Owned(*objects), 0);
   for (size_t i = 0; i < candidates.size(); ++i) EXPECT_NO_THROW(RaftObjectStorageTestPeer::Candidate(*objects));
-  EXPECT_THROW(RaftObjectStorageTestPeer::Candidate(*objects), MetadataCommitBusy);
+  EXPECT_THROW(RaftObjectStorageTestPeer::Candidate(*objects), ObjectOwnershipQuotaBusy);
   storage->Close();
 }
 

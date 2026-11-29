@@ -22,6 +22,11 @@
 #include "common/byte_codec.h"
 
 namespace bustub {
+auto SnapshotStore::HasCandidateBudget() const noexcept -> bool { return !object_ || object_->HasCandidateBudget(); }
+void SnapshotStore::SetSnapshotQuotaDeferred(bool deferred) noexcept {
+  if (object_) object_->SetSnapshotQuotaDeferred(deferred);
+}
+auto SnapshotStore::SnapshotQuotaDeferred() const noexcept -> bool { return object_ && object_->SnapshotQuotaDeferred(); }
 void SnapshotStore::EnterDraining() { if (object_) object_->EnterDraining(); }
 void SnapshotStore::LeaveDraining() { if (object_) object_->LeaveDraining(); }
 

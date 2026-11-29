@@ -84,6 +84,9 @@ class RaftNode {
   auto TakeProposalError(uint64_t index) -> std::exception_ptr;
   auto CreateSnapshot() -> bool;
   auto Busy() const -> bool;
+  auto SnapshotQuotaDeferred() const noexcept -> bool { return snapshot_quota_deferred_; }
+  auto SnapshotCandidateBudgetAvailable() const noexcept -> bool;
+  void ClearSnapshotQuotaDeferred() noexcept;
   auto SnapshotInProgress() const -> bool { return snapshot_building_; }
   auto SnapshotCaptured() const -> bool { return snapshot_build_ != nullptr; }
   void Poll();
@@ -230,6 +233,7 @@ class RaftNode {
   // Destroyed explicitly before stores and input leases. Workers never access this node.
   std::unique_ptr<SnapshotTasks> snapshot_tasks_;
   bool snapshot_building_{false};
+  bool snapshot_quota_deferred_{false};
   std::shared_ptr<SnapshotCapture> snapshot_capture_;
   std::shared_ptr<TaskExecutor::Result<bool>> snapshot_build_;
   // Highest snapshot request observed in this term. Keep it after cancellation

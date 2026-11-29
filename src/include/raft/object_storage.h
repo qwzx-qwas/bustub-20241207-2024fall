@@ -6,12 +6,19 @@
 #include <exception>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "storage/disk/node_storage.h"
 
 namespace bustub {
+/** Ownership pressure needs reclamation, not metadata admission retries. */
+class ObjectOwnershipQuotaBusy : public std::runtime_error {
+ public:
+  using std::runtime_error::runtime_error;
+};
+
 struct RaftObjectOptions {
   uint64_t segment_bytes_;
   uint64_t io_chunk_bytes_;
@@ -43,6 +50,9 @@ class RaftObjectStorage {
    * Returns the number of completely removed bodies, not partial steps.
    * One serialized maintenance caller per context. */
   auto Collect(size_t limit) -> size_t;
+  auto HasCandidateBudget() const noexcept -> bool;
+  void SetSnapshotQuotaDeferred(bool deferred) noexcept;
+  auto SnapshotQuotaDeferred() const noexcept -> bool;
   void EnterDraining();
   void LeaveDraining();
   auto IsDraining() const noexcept -> bool { return draining_depth_.load() > 0; }
@@ -85,6 +95,7 @@ class RaftObjectStorage {
   std::mutex allocation_mutex_;
   uint64_t next_object_{16};
   std::atomic<size_t> owned_objects_{0};
+  std::atomic<bool> snapshot_quota_deferred_{false};
   std::atomic<uint32_t> draining_depth_{0};
   std::atomic<uint64_t> relocation_reset_epoch_{0};  // Restart resets optional log relocation backoff.
   std::atomic<size_t> in_flight_try_commits_{0};

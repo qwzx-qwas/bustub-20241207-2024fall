@@ -311,6 +311,8 @@ void DistributedNode::Start() {
       state_changed_.notify_all();
       NotifyClients();
     });
+    raft_node_->ClearSnapshotQuotaDeferred();
+    snapshot_draining_ = false;
     running_ = true;
     tick_thread_ = std::thread([this] { TickLoop(); });
     client_thread_ = std::thread([this] { ClientLoop(); });
@@ -844,6 +846,14 @@ void DistributedNode::ReconcileActiveWrite() {
 }
 
 void DistributedNode::MaybeCreateSnapshot() {
+  if (raft_node_->SnapshotQuotaDeferred()) {
+    if (!raft_node_->SnapshotCandidateBudgetAvailable()) {
+      // Reclamation must run while foreground writes can use the pristine tail.
+      snapshot_draining_ = false;
+      return;
+    }
+    raft_node_->ClearSnapshotQuotaDeferred();
+  }
   const auto latest = raft_node_->LatestSnapshot();
   const auto boundary = latest ? latest->last_included_index_ : 0;
   snapshot_draining_ = !raft_node_->SnapshotCaptured() && raft_node_->LeaderReady() &&
