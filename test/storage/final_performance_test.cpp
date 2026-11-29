@@ -3,6 +3,8 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
+#include <sys/syscall.h>
+#include <cerrno>
 #include <unistd.h>
 #include <cstdio>
 #include <filesystem>
@@ -33,6 +35,53 @@
 #include "raft/synchronous_test_node.h"
 #include "recovery/node_directory.h"
 #include "storage/disk/node_storage.h"
+
+// Test-local syscall fault: perform the real barrier, then report an uncertain
+// result at one selected boundary. No production fault hooks or skipped IO.
+namespace {
+std::atomic<unsigned> a5_sync_countdown{0};
+std::atomic<unsigned> a5_sync_faults{0};
+struct A5SyncGateState {
+  std::mutex mutex_;
+  std::condition_variable changed_;
+  bool entered_{false}, released_{false};
+};
+std::shared_ptr<A5SyncGateState> a5_sync_gate;
+class A5SyncGate {
+ public:
+  A5SyncGate() { std::atomic_store(&a5_sync_gate, state_); }
+  ~A5SyncGate() { Release(); }
+  auto Entered() -> bool {
+    std::unique_lock lock(state_->mutex_);
+    return state_->changed_.wait_for(lock, std::chrono::seconds(2), [&] { return state_->entered_; });
+  }
+  void Release() {
+    std::atomic_store(&a5_sync_gate, std::shared_ptr<A5SyncGateState>{});
+    std::lock_guard lock(state_->mutex_);
+    state_->released_ = true;
+    state_->changed_.notify_all();
+  }
+ private:
+  std::shared_ptr<A5SyncGateState> state_{std::make_shared<A5SyncGateState>()};
+};
+}
+extern "C" auto fdatasync(int fd) -> int {
+  const auto result = static_cast<int>(syscall(SYS_fdatasync, fd));
+  if (auto gate = std::atomic_exchange(&a5_sync_gate, std::shared_ptr<A5SyncGateState>{})) {
+    std::unique_lock lock(gate->mutex_);
+    gate->entered_ = true;
+    gate->changed_.notify_all();
+    gate->changed_.wait(lock, [&] { return gate->released_; });
+  }
+  auto left = a5_sync_countdown.load();
+  while (left != 0 && !a5_sync_countdown.compare_exchange_weak(left, left - 1)) {}
+  if (left == 1) {
+    a5_sync_faults.fetch_add(1);
+    errno = EIO;
+    return -1;
+  }
+  return result;
+}
 
 namespace bustub {
 class RaftObjectStorageTestPeer {
@@ -78,6 +127,11 @@ class ObjectLogStoreTestPeer {
   static auto ReadAll(ObjectLogStore &log) -> std::vector<ReplicatedLogEntry> {
     std::lock_guard lock(*log.mutex_);
     return log.Entries(log.base_ + 1, log.Last());
+  }
+  static void PublishProbe(ObjectLogStore &log, size_t segments, bool *started) {
+    std::vector<ObjectLogStore::Segment> next;
+    for (size_t n = 0; n < segments; ++n) next.push_back({16 + n, 0, 1});
+    log.Publish(std::move(next), {}, 0, 0, started);
   }
   static auto Blocked(ObjectLogStore &log) -> bool { return log.relocation_blocked_epoch_.has_value(); }
   static auto Partial(ObjectLogStore &log) -> bool { return log.relocation_had_partial_write_; }
@@ -1311,6 +1365,185 @@ auto RetirementNodeConfig(DeviceFixture &f) -> DistributedNodeConfig {
   return config;
 }
 }  // namespace
+
+TEST(FinalPerformanceTest, A5ReplaceBodyFailureRetiresOrDefersCandidates) {
+  for (const bool draining : {false, true}) {
+    SCOPED_TRACE(draining);
+    RetirementFixture f;
+    const auto unit = f.config.deployment_.storage_.objects_->allocator_.allocation_bytes_;
+    f.config.deployment_.storage_.objects_->max_write_bytes_ = unit;
+    f.config.deployment_.raft_.io_chunk_bytes_ = 2 * unit;
+    auto storage = OpenStorage(f);
+    auto objects = RaftObjectStorage::Create(storage, f.config.deployment_.space_, f.config.deployment_.raft_);
+    ObjectLogStore log(objects, 0, std::make_shared<std::mutex>());
+    const auto candidate = RaftObjectStorageTestPeer::NextObject(*objects);
+    if (draining) objects->EnterDraining();
+    EXPECT_THAT([&] { log.Replace(1, {{1, 1, 1, EntryType::COMMAND_BATCH, std::vector<std::byte>(2 * unit)}}); },
+                testing::Throws<MetadataError>(testing::Property(&MetadataError::IsTransientSpace, false)));
+    EXPECT_EQ(log.Last(), 0U);
+    EXPECT_EQ(RaftObjectStorageTestPeer::NextObject(*objects), candidate + 1);
+    EXPECT_EQ(RaftObjectStorageTestPeer::DeferredCount(*objects), draining ? 1U : 0U);
+    EXPECT_FALSE(RaftObjectStorageTestPeer::RecordedError(*objects));
+    if (draining) objects->LeaveDraining();
+    EXPECT_EQ(CollectRemoved(*objects, 1), 1U);
+    ExpectRemoved(*storage, f.config.deployment_.space_, candidate);
+    storage->Close();
+  }
+}
+
+TEST(FinalPerformanceTest, A5PublishMarkerSeparatesCheckFromStoppedCommit) {
+  RetirementFixture f;
+  auto storage = OpenStorage(f);
+  auto objects = RaftObjectStorage::Create(storage, f.config.deployment_.space_, f.config.deployment_.raft_);
+  ObjectLogStore log(objects, 0, std::make_shared<std::mutex>());
+  bool started = false;
+  EXPECT_THROW(ObjectLogStoreTestPeer::PublishProbe(log, f.config.deployment_.storage_.transactions_->max_operations_,
+                                                   &started), std::invalid_argument);
+  EXPECT_FALSE(started);
+  storage->Close();
+  EXPECT_THROW(ObjectLogStoreTestPeer::PublishProbe(log, 1, &started), MetadataError);
+  EXPECT_TRUE(started);
+  EXPECT_EQ(RaftObjectStorageTestPeer::DeferredCount(*objects), 0U);
+}
+
+TEST(FinalPerformanceTest, A5ReplaceIndeterminateKeepsPublishedLogAndErrorPrecedesDraining) {
+  RetirementFixture f;
+  auto storage = OpenStorage(f);
+  const auto space = f.config.deployment_.space_;
+  auto objects = RaftObjectStorage::Create(storage, space, f.config.deployment_.raft_);
+  const ReplicatedLogEntry entry{1, 1, 7, EntryType::NOOP, {}};
+  const auto candidate = RaftObjectStorageTestPeer::NextObject(*objects);
+  {
+    ObjectLogStore log(objects, 0, std::make_shared<std::mutex>());
+    const auto faults = a5_sync_faults.load();
+    // Candidate Journal, body Data, body Journal, then publication Journal.
+    a5_sync_countdown.store(4);
+    EXPECT_THROW(log.Replace(1, {entry}), std::system_error);
+    a5_sync_countdown.store(0);
+    EXPECT_EQ(a5_sync_faults.load(), faults + 1);
+    EXPECT_EQ(log.Last(), 0U);  // Foreground never reported durable success.
+    const auto error = RaftObjectStorageTestPeer::RecordedError(*objects);
+    ASSERT_TRUE(error);  // Only an Indeterminate Commit records this error.
+    EXPECT_EQ(RaftObjectStorageTestPeer::DeferredCount(*objects), 0U);
+    objects->EnterDraining();
+    EXPECT_NO_THROW(RaftObjectStorageTestPeer::Retire(*objects, candidate));
+    EXPECT_EQ(RaftObjectStorageTestPeer::DeferredCount(*objects), 0U);
+    EXPECT_EQ(RaftObjectStorageTestPeer::RecordedError(*objects), error);
+    objects->LeaveDraining();
+  }
+  objects.reset();
+  storage->Close();
+  storage->Open();
+  objects = RaftObjectStorage::Open(storage, space, f.config.deployment_.raft_);
+  ObjectLogStore recovered(objects, 0, std::make_shared<std::mutex>());
+  ASSERT_EQ(recovered.Last(), 1U);
+  EXPECT_EQ(recovered.Entries(1, 1).front().term_, entry.term_);
+  EXPECT_EQ(objects->Collect(8), 0U);
+  EXPECT_GT(storage->Objects().Describe({space, candidate}).size_, 0U);
+  const auto owner = storage->Objects().Control({space, 4}, candidate);
+  ASSERT_TRUE(owner);
+  ByteReader reader(*owner);
+  EXPECT_EQ(reader.ReadU64(), 1U);
+  EXPECT_EQ(reader.ReadU64(), 1U);  // Live, never retired by Replace's catch.
+  storage->Close();
+}
+
+TEST(FinalPerformanceTest, A5DeferredFixedLimitFailsPendingAdmissionAndCloses) {
+  RetirementFixture f;
+  auto options = f.config.deployment_.storage_;
+  options.objects_->allocator_.max_reservations_ = 1;
+  const auto unit = options.objects_->allocator_.allocation_bytes_;
+  options.journal_.max_record_bytes_ = 32 * unit;
+  BlockDevice device(options.device_path_, options.device_);
+  IOExecutor executor(device, options.io_);
+  BootstrapStore bootstrap(executor);
+  bootstrap.Create(f.config.layout_);
+  bootstrap.Open(options.identity_);
+  MetadataEngine metadata(bootstrap, options.journal_identity_, options.journal_, options.metadata_);
+  metadata.Create();
+  DataAllocator allocator(metadata, options.objects_->allocator_);
+  Durable(allocator.Create());
+  ObjectMappingStore mapping(allocator, options.objects_->mapping_);
+  Durable(mapping.Create());
+  ObjectReferenceManager refs(mapping, options.objects_->references_);
+  RegionManager regions(bootstrap);
+  auto limits = options.io_;
+  limits.max_buffer_bytes_ = 8 * unit;
+  limits.progress_buffer_bytes_ = 0;
+  ObjectIO io(regions, executor, allocator, mapping, refs, options.objects_->max_read_bytes_,
+              options.objects_->max_write_bytes_, limits, 0);
+  const auto space = mapping.CreateSpace(mapping.Read());
+  Durable(space.result_);
+  const ObjectKey key{*space.space_, 17}, waiting_key{*space.space_, 18};
+  Durable(mapping.CreateObject(mapping.Read(), key, 0, ObjectSizeMode::Variable));
+  Durable(mapping.CreateObject(mapping.Read(), waiting_key, 0, ObjectSizeMode::Variable));
+  // Persist a recoverable Deferred obligation before starting its executor.
+  // Its Data batch exceeds the fixed IO buffer limit, but Journal redo fits.
+  {
+    const auto view = mapping.Read();
+    std::vector<ObjectChange> changes{{ObjectOperation::Write, key, view.Describe(key).version_, 0,
+                                       16 * unit, ObjectSizeMode::Variable, {}, true}};
+    std::vector<CommonInput> bytes(1);
+    bytes.front().owned_.resize(16 * unit, std::byte{42});
+    auto write = io.WriteCommon(view, &changes, bytes, {}, {});
+    ASSERT_TRUE(write.durable_);
+    Durable(ObjectMappingAccess::Apply(mapping, view, changes, &*write.reservation_, {}, {bytes.front().owned_}));
+  }
+  auto reservation = allocator.Reserve(unit);  // Force the next task into Pending admission retry.
+  auto memory = std::make_shared<ResourceBudget>(ResourceBudgetOptions{256 * unit, unit, 128 * unit});
+  auto pressure = ResourceAccount::Create(memory);
+  ASSERT_TRUE(pressure->Reserve(248 * unit, true));
+  ResourceCharge held(pressure, 248 * unit, true);  // Deferred cannot yet reserve its 16-unit payload.
+  ObjectTransactionPipeline pipeline(io, mapping, refs, *options.transactions_, memory);
+  ObjectMutation op{ObjectOperation::Write, waiting_key, 0, ObjectSizeMode::Variable,
+                    std::vector<std::byte>(unit, std::byte{7})};
+  op.common_only_ = true;
+  ObjectTransaction tx{{std::move(op)}, {}};
+  auto submitted = pipeline.Submit(tx);
+  ASSERT_EQ(submitted.admission_, IOAdmission::Accepted);
+  EXPECT_TRUE(AwaitRetirement([&] { return submitted.ticket_->WaitingForMetadataAdmission(); }));
+  EXPECT_FALSE(submitted.ticket_->WaitFor(std::chrono::milliseconds(0)));
+  EXPECT_FALSE(pipeline.Error());
+  // Hold a separate accepted Journal at its actual completion boundary.
+  A5SyncGate gate;
+  ObjectTransaction committing{{}, {{{*space.space_, 19}, 1, std::vector<std::byte>{std::byte{9}}}}};
+  auto accepted = pipeline.Submit(committing);
+  ASSERT_EQ(accepted.admission_, IOAdmission::Accepted);
+  ASSERT_TRUE(gate.Entered());
+  held.Reset();
+  const bool finished = submitted.ticket_->WaitFor(std::chrono::seconds(2));
+  EXPECT_TRUE(finished);  // Must finish with accepting_ still true and allocator still occupied.
+  EXPECT_TRUE(AwaitRetirement([&] { return pipeline.Error() != nullptr; }));
+  const auto error = pipeline.Error();
+  ASSERT_TRUE(error);
+  EXPECT_THAT([&] { std::rethrow_exception(error); },
+              testing::Throws<MetadataError>(testing::AllOf(
+                  testing::Property(&MetadataError::Code, MetadataErrorCode::ResourceUnavailable),
+                  testing::Property(&MetadataError::IsTransientSpace, false))));
+  if (finished) {
+    EXPECT_EQ(submitted.ticket_->Disposition(), ObjectTransactionDisposition::Failed);
+    EXPECT_EQ(submitted.ticket_->Result().outcome_, JournalOutcome::NotCommitted);
+    EXPECT_EQ(submitted.ticket_->Result().error_, error);
+  }
+  // The fault must also beat ordinary memory pressure during new submission.
+  EXPECT_FALSE(accepted.ticket_->WaitFor(std::chrono::milliseconds(20)));
+  ASSERT_TRUE(pressure->Reserve(256 * unit - 1, true));
+  ResourceCharge full(pressure, 256 * unit - 1, true);
+  ObjectTransaction rejected{{}, {{waiting_key, 1, std::vector<std::byte>(2, std::byte{1})}}};
+  EXPECT_EQ(pipeline.Submit(rejected).admission_, IOAdmission::Stopped);
+  EXPECT_EQ(rejected.controls_.size(), 1U);
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  EXPECT_EQ(pipeline.Error(), error);
+  EXPECT_EQ(ObjectMappingAccess::Pending(mapping.Read(), 1).size(), 1U);  // Recovery obligation survives.
+  auto closed = std::async(std::launch::async, [&] { pipeline.Close(); });
+  EXPECT_EQ(closed.wait_for(std::chrono::milliseconds(20)), std::future_status::timeout);
+  gate.Release();
+  EXPECT_EQ(closed.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+  closed.get();
+  ASSERT_TRUE(accepted.ticket_->WaitFor(std::chrono::milliseconds(0)));
+  Durable(accepted.ticket_->Result());
+  EXPECT_EQ(accepted.ticket_->Disposition(), ObjectTransactionDisposition::Durable);
+}
 
 TEST(FinalPerformanceTest, R1AllocatorLayoutRejectionAndFreeEpoch) {
   RetirementFixture f;
@@ -2680,11 +2913,11 @@ TEST(FinalPerformanceTest, RetirementNonTransientNotCommittedPreservesErrorAndSt
       *objects, {{}, {RaftObjectStorageTestPeer::Own(*objects, deferred_cand, 2, 2)}});
   EXPECT_EQ(err_sub.result_, RaftObjectStorageTestPeer::TryCommitResult::Error);
   EXPECT_EQ(err_sub.error_, first_recorded);
-  // Queue a status==0 item while draining, then verify Collect() surfaces the
-  // failure instead of swallowing it.
+  // An existing error takes precedence over draining: never enqueue more work.
+  // Collect still surfaces the original failure.
   objects->EnterDraining();
   RaftObjectStorageTestPeer::Retire(*objects, deferred_cand);
-  EXPECT_EQ(RaftObjectStorageTestPeer::DeferredCount(*objects), 1U);
+  EXPECT_EQ(RaftObjectStorageTestPeer::DeferredCount(*objects), 0U);
   objects->LeaveDraining();
   EXPECT_THAT([&] { objects->Collect(1); },
               testing::Throws<MetadataError>(testing::Property(&MetadataError::Code, MetadataErrorCode::NotReady)));

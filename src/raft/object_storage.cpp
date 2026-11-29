@@ -237,10 +237,13 @@ auto RaftObjectStorage::TryCommitDetailed(ObjectTransaction transaction) -> TryS
 }
 void RaftObjectStorage::RetireOrDefer(uint64_t object, uint64_t kind) {
   try {
-    if (IsDraining()) {
+    {
       std::lock_guard lock(state_->mutex_);
-      state_->deferred_retire_.emplace(object, kind);
-      return;
+      if (state_->error_) return;
+      if (IsDraining()) {
+        state_->deferred_retire_.emplace(object, kind);
+        return;
+      }
     }
     const auto sub = TryCommitDetailed({{}, {Own(object, kind, 2)}});
     if (sub.result_ == TryCommitResult::NotAdmitted || sub.result_ == TryCommitResult::SpaceUnavailable) {

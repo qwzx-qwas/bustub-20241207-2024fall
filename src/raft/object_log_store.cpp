@@ -165,9 +165,11 @@ auto ObjectLogStore::Controls(const std::vector<Segment> &segments, size_t entri
   }
   return out;
 }
-void ObjectLogStore::Publish(std::vector<Segment> segments, std::vector<Location> index, uint64_t base, uint64_t term) {
+void ObjectLogStore::Publish(std::vector<Segment> segments, std::vector<Location> index, uint64_t base, uint64_t term,
+                             bool *publish_started) {
   auto controls = Controls(segments, index.size(), base, term);
   storage_->Check(controls);
+  if (publish_started) *publish_started = true;
   storage_->Commit({{}, std::move(controls)});
   segments_.swap(segments);
   index_.swap(index);
@@ -273,6 +275,7 @@ void ObjectLogStore::Replace(uint64_t from, const std::vector<ReplicatedLogEntry
   }
   storage_->Check(Controls(segments, next.size(), base_, base_term_));
   std::map<uint64_t, uint64_t> allocated;
+  bool publish_started = false;
   try {
     for (auto &p : pending) {
       if (p.candidate_) {
@@ -293,14 +296,15 @@ void ObjectLogStore::Replace(uint64_t from, const std::vector<ReplicatedLogEntry
         storage_->Append(segments[p.segment_].object_, p.data_);
       }
     }
-    Publish(std::move(segments), std::move(next), base_, base_term_);
+    Publish(std::move(segments), std::move(next), base_, base_term_, &publish_started);
   } catch (...) {
     const auto error = std::current_exception();
-    for (const auto &[unused, object] : allocated) {
-      static_cast<void>(unused);
-      try {
-        storage_->Commit({{}, {storage_->Own(object, 1, 2)}});
-      } catch (...) {
+    // Once publication starts, its outcome may be uncertain. Recovery owns
+    // these candidates; retiring one here could delete a published log segment.
+    if (!publish_started) {
+      for (const auto &[unused, object] : allocated) {
+        static_cast<void>(unused);
+        storage_->RetireOrDefer(object, 1);
       }
     }
     std::rethrow_exception(error);

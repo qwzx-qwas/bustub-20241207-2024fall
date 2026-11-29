@@ -36,7 +36,8 @@ class ObjectLogStore {
   auto PlanCleaning() -> std::unique_ptr<Cleaning>;
   void ResetRelocationBackoff();
   auto ReadEntry(const Location &location, const std::vector<Segment> &segments) const -> ReplicatedLogEntry;
-  void Publish(std::vector<Segment> segments, std::vector<Location> index, uint64_t base, uint64_t term);
+  void Publish(std::vector<Segment> segments, std::vector<Location> index, uint64_t base, uint64_t term,
+               bool *publish_started = nullptr);
   auto Controls(const std::vector<Segment> &segments, size_t entries, uint64_t base, uint64_t term)
       -> std::vector<ObjectControlMutation>;
   std::shared_ptr<RaftObjectStorage> storage_;

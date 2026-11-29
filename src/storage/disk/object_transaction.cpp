@@ -272,7 +272,10 @@ struct ObjectTransactionPipeline::Impl {
       throw std::invalid_argument("one object transaction exceeds pending byte budget");
     }
     const bool progress = ProgressWork::Active();
-    if (!memory_->Reserve(ram, progress)) return {IOAdmission::Full, std::nullopt};
+    if (!memory_->Reserve(ram, progress)) {
+      std::lock_guard<std::mutex> lock(state_->mutex_);
+      return {!state_->accepting_ || state_->error_ ? IOAdmission::Stopped : IOAdmission::Full, std::nullopt};
+    }
     ResourceCharge memory(memory_, ram, progress);
     auto task = std::make_shared<ObjectTransactionData>();
     task->conflict_keys_.reserve(count);
@@ -471,11 +474,13 @@ struct ObjectTransactionPipeline::Impl {
     std::list<std::shared_ptr<ObjectTransactionData>> live;
     for (;;) {
       bool closing;
+      std::exception_ptr error;
       bool retry_admission = false;
       {
         std::lock_guard<std::mutex> lock(state_->mutex_);
         live.splice(live.end(), state_->pending_);
         closing = !state_->accepting_;
+        error = state_->error_;
         state_->notified_ = false;
       }
       for (auto it = live.begin(); it != live.end(); ++it) {
@@ -489,6 +494,10 @@ struct ObjectTransactionPipeline::Impl {
             continue;
           }
           if (task.step_ == Step::Pending) {
+            if (error) {
+              Fail(task, error, ObjectTransactionDisposition::Failed);
+              continue;
+            }
             if (closing) {
               Fail(task,
                    std::make_exception_ptr(MetadataError(MetadataErrorCode::NotReady, "closed before object execution")),
@@ -545,9 +554,9 @@ struct ObjectTransactionPipeline::Impl {
             }
           }
         } catch (...) {
-          const auto error = std::current_exception();
-          const bool transient = Transient(error);
-          if (transient && !closing && task.step_ != Step::Writing) {
+          const auto failure = std::current_exception();
+          const bool transient = Transient(failure);
+          if (transient && !closing && !error && task.step_ != Step::Writing) {
             task.reads_.clear();
             task.view_.reset();
             task.changes_.clear();
@@ -565,10 +574,10 @@ struct ObjectTransactionPipeline::Impl {
             continue;  // No failed submitted IO is retried; only pre-IO admission.
           }
           const auto disposition = transient ? ObjectTransactionDisposition::Yielded
-                                             : (IsSpaceUnavailable(error)
+                                             : (IsSpaceUnavailable(failure)
                                                     ? ObjectTransactionDisposition::SpaceUnavailable
                                                     : ObjectTransactionDisposition::Failed);
-          Fail(task, error, disposition);
+          Fail(task, failure, disposition);
         }
       }
       live.remove_if([](const auto &task) { return task->step_ == Step::Done; });
@@ -580,7 +589,9 @@ struct ObjectTransactionPipeline::Impl {
       }
       if (retry_admission) {
         // External callers may return F02 capacity without a pipeline event.
-        state_->changed_.wait_for(lock, options_.retry_interval_, [&] { return state_->notified_; });
+        state_->changed_.wait_for(lock, options_.retry_interval_, [&] {
+          return state_->notified_ || state_->error_ != nullptr;
+        });
       } else {
         state_->changed_.wait(lock, [&] { return state_->notified_; });
       }
@@ -640,7 +651,15 @@ struct ObjectTransactionPipeline::Impl {
                 disposition = ObjectTransactionDisposition::Yielded;
                 throw ObjectRetryCancelled();
               }
-              std::this_thread::sleep_for(options_.retry_interval_);
+              std::unique_lock lock(state_->mutex_);
+              if (state_->error_) std::rethrow_exception(state_->error_);
+              if (!state_->accepting_) {
+                disposition = ObjectTransactionDisposition::Yielded;
+                throw MetadataError(MetadataErrorCode::NotReady, "object transaction closed before metadata admission");
+              }
+              state_->changed_.wait_for(lock, options_.retry_interval_, [&] {
+                return state_->error_ || !state_->accepting_ || task->cancelled_.load();
+              });
             } catch (const MetadataCommitBusy &) {
               // The checkpoint/another holder has not admitted this metadata
               // attempt. Retain the already durable Data dependency and retry
@@ -882,7 +901,7 @@ struct ObjectTransactionPipeline::Impl {
     for (;;) {
       {
         std::unique_lock<std::mutex> lock(state_->mutex_);
-        state_->changed_.wait(lock, [&] { return state_->deferred_notified_ || !state_->accepting_; });
+        state_->changed_.wait(lock, [&] { return state_->deferred_notified_ || !state_->accepting_ || state_->error_; });
         if (!state_->accepting_ || state_->error_) return;
         state_->deferred_notified_ = false;
       }
@@ -890,7 +909,7 @@ struct ObjectTransactionPipeline::Impl {
         for (;;) {
           {
             std::lock_guard<std::mutex> lock(state_->mutex_);
-            if (!state_->accepting_) return;
+            if (!state_->accepting_ || state_->error_) return;
           }
           const auto tasks = ObjectMappingAccess::Pending(mapping_.Read(), 1);
           if (tasks.empty()) break;
@@ -918,22 +937,26 @@ struct ObjectTransactionPipeline::Impl {
           // Data is durable. Completion metadata needs neither the decoded
           // body nor its credits; retaining them here can block its own retry.
           for (;;) {
+            {
+              std::lock_guard<std::mutex> lock(state_->mutex_);
+              if (!state_->accepting_ || state_->error_) return;
+            }
             try {
               const auto result = ObjectMappingAccess::Complete(mapping_, mapping_.Read(), task);
               if (result.outcome_ != JournalOutcome::Durable) std::rethrow_exception(result.error_);
               break;
             } catch (const MetadataViewConflict &) {
-              continue;  // Rebuild only completion metadata; never repeat accepted device IO.
+              continue;  // Recheck error/close above; never repeat accepted device IO.
             } catch (const MetadataCommitBusy &) {
               // Wait below, without repeating accepted device IO.
             } catch (const MetadataError &e) {
-              if (e.Code() != MetadataErrorCode::ResourceUnavailable) throw;
+              if (e.Code() != MetadataErrorCode::ResourceUnavailable || !e.IsTransientSpace()) throw;
               // The Data write is already durable. Wait only for completion
               // metadata; pressure is not corruption or permission to drop it.
             }
             RetryDeferred();
             std::lock_guard<std::mutex> lock(state_->mutex_);
-            if (!state_->accepting_) return;
+            if (!state_->accepting_ || state_->error_) return;
           }
         }
       } catch (const JournalError &e) {
@@ -947,7 +970,7 @@ struct ObjectTransactionPipeline::Impl {
       } catch (const MetadataCommitBusy &) {
         RetryDeferred();
       } catch (const MetadataError &e) {
-        if (e.Code() != MetadataErrorCode::ResourceUnavailable) {
+        if (e.Code() != MetadataErrorCode::ResourceUnavailable || !e.IsTransientSpace()) {
           RecordError(std::current_exception());
           return;
         }
@@ -960,7 +983,7 @@ struct ObjectTransactionPipeline::Impl {
   }
   void RetryDeferred() {
     std::unique_lock<std::mutex> lock(state_->mutex_);
-    state_->changed_.wait_for(lock, options_.retry_interval_, [&] { return !state_->accepting_; });
+    state_->changed_.wait_for(lock, options_.retry_interval_, [&] { return !state_->accepting_ || state_->error_; });
     state_->deferred_notified_ = true;
   }
   void RecordError(std::exception_ptr error) {
@@ -968,6 +991,7 @@ struct ObjectTransactionPipeline::Impl {
     if (!state_->error_) {
       state_->error_ = std::move(error);
     }
+    state_->deferred_notified_ = true;
     state_->notified_ = true;
     state_->changed_.notify_all();
   }
