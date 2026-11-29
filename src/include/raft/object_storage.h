@@ -86,6 +86,7 @@ class RaftObjectStorage {
   uint64_t next_object_{16};
   std::atomic<size_t> owned_objects_{0};
   std::atomic<uint32_t> draining_depth_{0};
+  std::atomic<uint64_t> relocation_reset_epoch_{0};  // Restart resets optional log relocation backoff.
   std::atomic<size_t> in_flight_try_commits_{0};
   std::atomic<size_t> in_flight_metadata_waits_{0};
   std::atomic<size_t> candidate_full_retries_{0};  // Read-only barrier for shutdown admission tests.

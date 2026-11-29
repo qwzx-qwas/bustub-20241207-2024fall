@@ -4,6 +4,7 @@
 #include "storage/disk/data_allocator.h"
 
 #include <algorithm>
+#include <atomic>
 #include <functional>
 #include <map>
 #include <mutex>  // NOLINT(build/c++11)
@@ -103,8 +104,12 @@ struct AllocationContext {
   }
   void Change(Words *words, const std::vector<StorageByteRange> &ranges, bool set) {
     EachWord(ranges, [&](uint64_t i, uint64_t mask) {
+      const auto before = Free(i);
       (*words)[i] = set ? (*words)[i] | mask : (*words)[i] & ~mask;
       Update(i);
+      if ((Free(i) & ~before) != 0) {
+        free_epoch_.fetch_add(1, std::memory_order_release);
+      }
     });
   }
   void Validate(const std::vector<StorageByteRange> &ranges) const {
@@ -138,6 +143,7 @@ struct AllocationContext {
   const uint64_t size_;
   const uint64_t units_;
   std::mutex mutex_;
+  std::atomic<uint64_t> free_epoch_{0};
   Words committed_, reserved_, quarantine_;
   std::vector<Summary> levels_;
   size_t tickets_{0};
@@ -391,8 +397,9 @@ struct DataAllocator::Impl {
     if (!found) {
       save_fragment();
       if (selected < need) {
-        Fail(!exhausted && seen < need ? AllocationErrorCode::NoSpace : AllocationErrorCode::ResourceUnavailable,
-             "allocation cannot satisfy available space or search/extent budget");
+        const bool layout_rejected = exhausted || seen >= need;
+        throw AllocationError(layout_rejected ? AllocationErrorCode::ResourceUnavailable : AllocationErrorCode::NoSpace,
+                              "allocation cannot satisfy available space or search/extent budget", layout_rejected);
       }
     }
     c.Change(&c.reserved_, state->ranges_, true);
@@ -498,6 +505,9 @@ auto DataAllocator::AllocationUnit() const -> uint64_t { return impl_->context_-
 auto DataAllocator::Create() -> JournalResult { return impl_->Create(); }
 void DataAllocator::Open() { impl_->Open(); }
 auto DataAllocator::Reserve(uint64_t bytes) -> DataReservation { return impl_->Reserve(bytes); }
+auto DataAllocator::FreeEpoch() const noexcept -> uint64_t {
+  return impl_->context_->free_epoch_.load(std::memory_order_acquire);
+}
 void DataAllocator::CheckCommit(const DataReservation &reservation,
                                 const std::vector<MetadataMutation> &related) const {
   auto &c = *impl_->context_;

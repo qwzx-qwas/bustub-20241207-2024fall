@@ -34,11 +34,14 @@ enum class AllocationErrorCode {
 };
 class AllocationError : public std::runtime_error {
  public:
-  AllocationError(AllocationErrorCode code, const std::string &message) : std::runtime_error(message), code_(code) {}
+  AllocationError(AllocationErrorCode code, const std::string &message, bool layout_rejected = false)
+      : std::runtime_error(message), code_(code), layout_rejected_(layout_rejected) {}
   auto Code() const -> AllocationErrorCode { return code_; }
+  auto IsLayoutRejected() const noexcept -> bool { return layout_rejected_; }
 
  private:
   AllocationErrorCode code_;
+  bool layout_rejected_{false};
 };
 
 struct DataAllocationUsage {
@@ -98,6 +101,7 @@ class DataAllocator {
   auto Create() -> JournalResult;
   void Open();
   auto Usage() const -> DataAllocationUsage;
+  auto FreeEpoch() const noexcept -> uint64_t;
   auto Reserve(uint64_t bytes) -> DataReservation;
   /** Bounds the companion records plus actual bitmap records before data IO. */
   void CheckCommit(const DataReservation &reservation, const std::vector<MetadataMutation> &related) const;

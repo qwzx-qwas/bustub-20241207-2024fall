@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "../../src/storage/disk/object_transaction_internal.h"
+#include "../../src/raft/object_log_store.h"
 #include "../../tools/bustub-node/storage_config.h"
 #include "../storage_acceptance/p3_turnover.h"
 #include "common/byte_codec.h"
@@ -68,6 +69,24 @@ class RaftObjectStorageTestPeer {
   static auto AllocationLock(RaftObjectStorage &store) -> std::unique_lock<std::mutex> {
     return std::unique_lock(store.allocation_mutex_);
   }
+  static auto Log(RaftObjectStorage &store) -> std::shared_ptr<ObjectLogStore> { return store.log_.lock(); }
+  static auto NextObject(RaftObjectStorage &store) -> uint64_t { return store.next_object_; }
+  static void Chunk(RaftObjectStorage &store, uint64_t bytes) { store.options_.io_chunk_bytes_ = bytes; }
+};
+class ObjectLogStoreTestPeer {
+ public:
+  static auto ReadAll(ObjectLogStore &log) -> std::vector<ReplicatedLogEntry> {
+    std::lock_guard lock(*log.mutex_);
+    return log.Entries(log.base_ + 1, log.Last());
+  }
+  static auto Blocked(ObjectLogStore &log) -> bool { return log.relocation_blocked_epoch_.has_value(); }
+  static auto Partial(ObjectLogStore &log) -> bool { return log.relocation_had_partial_write_; }
+  static auto Backoff(ObjectLogStore &log) -> std::chrono::milliseconds { return log.relocation_backoff_; }
+  static auto Active(ObjectLogStore &log) -> bool { return log.cleaning_ != nullptr; }
+  static void HoldRetry(ObjectLogStore &log) {
+    log.relocation_retry_after_ = std::chrono::steady_clock::time_point::max();
+  }
+  static void ExpireRetry(ObjectLogStore &log) { log.relocation_retry_after_ = {}; }
 };
 class RaftNodeTestPeer {
  public:
@@ -1292,6 +1311,488 @@ auto RetirementNodeConfig(DeviceFixture &f) -> DistributedNodeConfig {
   return config;
 }
 }  // namespace
+
+TEST(FinalPerformanceTest, R1AllocatorLayoutRejectionAndFreeEpoch) {
+  RetirementFixture f;
+  auto options = f.config.deployment_.storage_;
+  const auto unit = options.objects_->allocator_.allocation_bytes_;
+  f.config.layout_.regions_[2] = *StorageByteRange::Create(f.config.layout_.regions_[2].Offset(), 16 * unit);
+  BlockDevice device(options.device_path_, options.device_);
+  IOExecutor executor(device, options.io_);
+  BootstrapStore bootstrap(executor);
+  bootstrap.Create(f.config.layout_);
+  bootstrap.Open(options.identity_);
+  MetadataEngine metadata(bootstrap, options.journal_identity_, options.journal_, options.metadata_);
+  metadata.Create();
+  auto limits = options.objects_->allocator_;
+  limits.max_extents_ = 1;
+  limits.max_request_bytes_ = 4 * unit + 1;
+  DataAllocator allocator(metadata, limits);
+  Durable(allocator.Create());
+  auto reject = [](auto action, AllocationErrorCode code, bool layout) {
+    try {
+      action();
+      FAIL() << "expected allocation rejection";
+    } catch (const AllocationError &error) {
+      EXPECT_EQ(error.Code(), code);
+      EXPECT_EQ(error.IsLayoutRejected(), layout);
+    }
+  };
+  EXPECT_EQ(allocator.FreeEpoch(), 0);
+  std::optional<DataAllocationLease> lease;
+  {
+    auto pending = allocator.Reserve(unit);
+    lease.emplace(pending.Lease());
+    reject([&] { allocator.SetQuarantine(metadata.Read(), pending.Extents(), true); },
+           AllocationErrorCode::ResourceUnavailable, false);
+  }
+  EXPECT_EQ(allocator.FreeEpoch(), 0);  // The last IO lease still owns the reservation.
+  lease.reset();
+  EXPECT_GT(allocator.FreeEpoch(), 0);
+  auto epoch = allocator.FreeEpoch();
+  std::vector<StorageByteRange> committed;
+  {
+    auto reservation = allocator.Reserve(unit);
+    committed = reservation.Extents();
+    Durable(allocator.Commit(metadata.Read(), reservation, {}));
+    EXPECT_EQ(allocator.FreeEpoch(), epoch);
+  }
+  EXPECT_EQ(allocator.FreeEpoch(), epoch);  // Committed reservation destruction is not a release.
+  Durable(allocator.Release(metadata.Read(), committed, {}));
+  EXPECT_GT(allocator.FreeEpoch(), epoch);
+  {
+    auto reservation = allocator.Reserve(unit);
+    Durable(allocator.Commit(metadata.Read(), reservation, {}));
+    committed = reservation.Extents();
+  }
+  Durable(allocator.SetQuarantine(metadata.Read(), committed, true));
+  epoch = allocator.FreeEpoch();
+  Durable(allocator.Release(metadata.Read(), committed, {}));
+  EXPECT_EQ(allocator.FreeEpoch(), epoch);  // Quarantine still masks the released committed bit.
+  Durable(allocator.SetQuarantine(metadata.Read(), committed, false));
+  EXPECT_GT(allocator.FreeEpoch(), epoch);
+  epoch = allocator.FreeEpoch();
+  // A failed quarantine transaction must roll back its temporary ReservationFence.
+  const auto stale = metadata.Read();
+  Durable(metadata.Commit(metadata.Read(), {{{42, 1, 1}, std::vector<std::byte>{std::byte{1}}}}));
+  EXPECT_THROW(allocator.SetQuarantine(stale, committed, true), MetadataError);
+  EXPECT_GT(allocator.FreeEpoch(), epoch);
+  EXPECT_EQ(allocator.Usage().free_bytes_, 16 * unit);
+  reject([&] { allocator.Reserve(4 * unit + 1); }, AllocationErrorCode::ResourceUnavailable, false);
+  auto tiny_bitmap = limits;
+  tiny_bitmap.max_bitmap_bytes_ = 1;
+  reject([&] { DataAllocator over_budget(metadata, tiny_bitmap); }, AllocationErrorCode::ResourceUnavailable, false);
+  reject([&] { allocator.SetQuarantine(metadata.Read(), {*StorageByteRange::Create(0, 5 * unit)}, true); },
+         AllocationErrorCode::ResourceUnavailable, false);
+  // Eight genuine one-unit holes: plenty of bytes, but max_extents==1 cannot place two units.
+  for (uint64_t i = 1; i < 16; i += 2)
+    Durable(allocator.SetQuarantine(metadata.Read(), {*StorageByteRange::Create(i * unit, unit)}, true));
+  epoch = allocator.FreeEpoch();
+  reject([&] { allocator.Reserve(2 * unit); }, AllocationErrorCode::ResourceUnavailable, true);
+  EXPECT_EQ(allocator.FreeEpoch(), epoch);  // Rejected search did not reserve/free anything.
+  for (uint64_t i = 0; i < 16; i += 2)
+    Durable(allocator.SetQuarantine(metadata.Read(), {*StorageByteRange::Create(i * unit, unit)}, true));
+  reject([&] { allocator.Reserve(unit); }, AllocationErrorCode::NoSpace, false);
+}
+
+TEST(FinalPerformanceTest, R1AllocatorSearchLimitIsLayoutRejection) {
+  RetirementFixture f;
+  auto options = f.config.deployment_.storage_;
+  BlockDevice device(options.device_path_, options.device_);
+  IOExecutor executor(device, options.io_);
+  BootstrapStore bootstrap(executor);
+  bootstrap.Create(f.config.layout_);
+  bootstrap.Open(options.identity_);
+  MetadataEngine metadata(bootstrap, options.journal_identity_, options.journal_, options.metadata_);
+  metadata.Create();
+  auto limits = options.objects_->allocator_;
+  limits.max_search_nodes_ = 1;
+  DataAllocator allocator(metadata, limits);
+  Durable(allocator.Create());
+  Durable(allocator.SetQuarantine(metadata.Read(), {*StorageByteRange::Create(0, limits.allocation_bytes_)}, true));
+  try {
+    allocator.Reserve(limits.allocation_bytes_);
+    FAIL() << "search must descend past the mixed root";
+  } catch (const AllocationError &error) {
+    EXPECT_EQ(error.Code(), AllocationErrorCode::ResourceUnavailable);
+    EXPECT_TRUE(error.IsLayoutRejected());
+  }
+  EXPECT_EQ(allocator.FreeEpoch(), 0);
+}
+
+TEST(FinalPerformanceTest, R1RelocationLayoutBackoffReclaimsAndResumes) {
+  for (const bool partial : {false, true}) {
+    SCOPED_TRACE(partial);
+    RetirementFixture f;
+    const auto unit = f.config.deployment_.storage_.objects_->allocator_.allocation_bytes_;
+    f.config.deployment_.storage_.objects_->allocator_.max_extents_ = 1;
+    f.config.deployment_.storage_.transactions_->deferred_max_bytes_ = 0;
+    f.config.deployment_.raft_.io_chunk_bytes_ = 4 * unit;
+    f.config.layout_.regions_[2] = *StorageByteRange::Create(f.config.layout_.regions_[2].Offset(), 32 * unit);
+    const auto space = f.config.deployment_.space_;
+    {
+      auto storage = OpenStorage(f);
+      RaftObjectStorage::Create(storage, space, f.config.deployment_.raft_);
+      storage->Close();
+    }
+    auto node = DistributedNode::Open(RetirementNodeConfig(f));
+    auto storage = DistributedNodeTestPeer::Storage(*node);
+    auto objects = DistributedNodeTestPeer::Objects(*node);
+    auto log = RaftObjectStorageTestPeer::Log(*objects);
+    ASSERT_TRUE(log);
+    const auto initial_committed = storage->Usage().data_.committed_bytes_;
+    std::vector<ReplicatedLogEntry> entries;
+    // Seven separate 1-unit segments via suffix replacement consume seven units;
+    // with >2048-byte entries, rewriting all seven (4 units) uniquely maximizes gain/cost.
+    for (uint64_t i = 1; i <= 7; ++i) {
+      entries.push_back({1, i, 1, EntryType::KV_COMMAND, std::vector<std::byte>(2100, std::byte{7})});
+      if (i < 7) {
+        ReplicatedLogEntry overwritten{1, i + 1, 1, EntryType::NOOP, {}};
+        log->Replace(i, {entries.back(), overwritten});
+      } else {
+        log->Replace(i, {entries.back()});
+      }
+    }
+    EXPECT_EQ(storage->Usage().data_.committed_bytes_, initial_committed + 7 * unit);
+    // Unmap the 6 tiny dead suffixes from suffix replacement directly so
+    // PlanCleaning() selects all 7 segments on the first Maintain() call.
+    for (uint64_t obj = 16; obj < 22; ++obj) {
+      const ObjectKey key{space, obj};
+      const auto sz = storage->Objects().Describe(key).size_;
+      ASSERT_GT(sz, 2100);
+      ObjectMutation unmap{ObjectOperation::Unmap, key, sz - 49, ObjectSizeMode::Variable, {}};
+      unmap.length_ = 49;
+      unmap.common_only_ = true;
+      ObjectTransaction tx{{std::move(unmap)}, {}};
+      auto sub = storage->SubmitObjects(tx);
+      while (sub.admission_ == IOAdmission::Full) {
+        std::this_thread::yield();
+        sub = storage->SubmitObjects(tx);
+      }
+      ASSERT_EQ(sub.admission_, IOAdmission::Accepted);
+      sub.ticket_->Wait();
+      Durable(sub.ticket_->Result());
+    }
+    ASSERT_FALSE(ObjectLogStoreTestPeer::Active(*log));
+    struct Filler { ObjectKey key_; uint64_t allocation_; bool removed_{false}; };
+    std::vector<Filler> fillers;
+    auto reclaim = [&](ObjectKey key, uint64_t allocation) {
+      const auto result = storage->ReclaimObject(storage->Objects(), key, allocation);
+      if (result.commit_) Durable(*result.commit_);
+      EXPECT_FALSE(result.scanning_);
+      return result.released_bytes_;
+    };
+    auto remove = [&](size_t i) {
+      auto &filler = fillers[i];
+      ASSERT_FALSE(filler.removed_);
+      Durable(storage->RemoveObject(storage->Objects(), filler.key_));
+      EXPECT_EQ(reclaim(filler.key_, filler.allocation_), unit);
+      filler.removed_ = true;
+    };
+    const auto filler_count = storage->Usage().data_.free_bytes_ / unit;
+    ASSERT_GE(filler_count, 10);
+    for (uint64_t i = 0; i < filler_count; ++i) {
+      const ObjectKey key{space, 1000 + i};
+      Durable(storage->CreateObject(storage->Objects(), key, 0, ObjectSizeMode::Variable));
+      ObjectMutation write{ObjectOperation::Append, key, 0, ObjectSizeMode::Variable,
+                           std::vector<std::byte>(unit, std::byte{9})};
+      write.common_only_ = true;
+      ObjectTransaction transaction{{std::move(write)}, {}};
+      auto submission = storage->SubmitObjects(transaction);
+      ASSERT_EQ(submission.admission_, IOAdmission::Accepted);
+      submission.ticket_->Wait();
+      Durable(submission.ticket_->Result());
+      fillers.push_back({key, storage->Objects().Resolve(key, 0, unit).spans_.front().data_->allocation_});
+    }
+    ASSERT_EQ(storage->Usage().data_.free_bytes_, 0);
+    // Alternating holes never contain a four-unit run. For partial mode leave
+    // precisely one two-unit run, consumed by the first durable append chunk.
+    for (size_t i = 0; i < fillers.size(); i += 2) remove(i);
+    if (partial) {
+      // Use the tail run, keeping the earlier holes separated.
+      remove(fillers.size() - 1 - fillers.size() % 2);
+    }
+    const auto initial_free = storage->Usage().data_.free_bytes_;
+    const auto owned = RaftObjectStorageTestPeer::Owned(*objects);
+    ASSERT_TRUE(log->Maintain());  // Plan.
+    ASSERT_TRUE(log->Maintain());  // Read.
+    ASSERT_TRUE(log->Maintain());  // Create.
+    const auto candidate = RaftObjectStorageTestPeer::NextObject(*objects) - 1;
+    // The current planner normally fits a job in one chunk. Narrow only the
+    // writer after planning to exercise TryAppend's real durable-prefix path;
+    // neither allocation failures nor job.written_ are injected.
+    if (partial) RaftObjectStorageTestPeer::Chunk(*objects, 2 * unit);
+    // Prove this exact physical layout reports ResourceUnavailable + layout,
+    // and that the global transaction classifier still reports Failed.
+    const auto probe = RaftObjectStorageTestPeer::TryCommitDetailed(
+        *objects, {{{ObjectOperation::Append, {space, candidate}, 0, ObjectSizeMode::Variable,
+                     std::vector<std::byte>(4 * unit, std::byte{1})}}, {}});
+    ASSERT_EQ(probe.result_, RaftObjectStorageTestPeer::TryCommitResult::Failed);
+    ASSERT_TRUE(probe.error_);
+    try {
+      std::rethrow_exception(probe.error_);
+    } catch (const AllocationError &error) {
+      EXPECT_EQ(error.Code(), AllocationErrorCode::ResourceUnavailable);
+      EXPECT_TRUE(error.IsLayoutRejected());
+    }
+    // Drive the failure through the production StoreRound error boundary.
+    std::promise<void> ran;
+    storage->SetStoreMaintenance([&] {
+      log->Maintain();
+      ran.set_value();
+    });
+    ASSERT_EQ(ran.get_future().wait_for(std::chrono::seconds(3)), std::future_status::ready);
+    storage->SetStoreMaintenance({});
+    ASSERT_TRUE(ObjectLogStoreTestPeer::Blocked(*log));
+    EXPECT_EQ(ObjectLogStoreTestPeer::Partial(*log), partial);
+    EXPECT_EQ(ObjectLogStoreTestPeer::Backoff(*log), std::chrono::milliseconds(50));
+    ObjectLogStoreTestPeer::HoldRetry(*log);
+    EXPECT_EQ(storage->Objects().Describe({space, candidate}).size_, partial ? 2 * unit : 0);
+    std::optional<uint64_t> candidate_allocation;
+    if (partial)
+      candidate_allocation = storage->Objects().Resolve({space, candidate}, 0, 2 * unit).spans_.front().data_->allocation_;
+    const auto blocked_epoch = storage->DataFreeEpoch();
+    ASSERT_TRUE(log->Maintain());  // Retire is allowed even with the deadline held indefinitely.
+    EXPECT_EQ(CollectRemoved(*objects, 1), 1);
+    ExpectRemoved(*storage, space, candidate);
+    EXPECT_EQ(RaftObjectStorageTestPeer::Owned(*objects), owned);
+    if (candidate_allocation) {
+      EXPECT_EQ(reclaim({space, candidate}, *candidate_allocation), 2 * unit);
+      EXPECT_GT(storage->DataFreeEpoch(), blocked_epoch);
+    }
+    EXPECT_EQ(storage->Usage().data_.free_bytes_, initial_free);
+    const auto next = RaftObjectStorageTestPeer::NextObject(*objects);
+    for (int turn = 0; turn < 100; ++turn) objects->Collect(1);
+    EXPECT_FALSE(ObjectLogStoreTestPeer::Active(*log));
+    EXPECT_EQ(RaftObjectStorageTestPeer::NextObject(*objects), next);
+    if (!partial) {
+      // Time alone permits a bounded retry even without a release event.
+      for (const auto delay : {100, 200, 400, 800, 1600, 3200, 5000, 5000}) {
+        ObjectLogStoreTestPeer::ExpireRetry(*log);
+        ASSERT_TRUE(log->Maintain());
+        ASSERT_TRUE(log->Maintain());
+        ASSERT_TRUE(log->Maintain());
+        const auto retry = RaftObjectStorageTestPeer::NextObject(*objects) - 1;
+        ASSERT_TRUE(log->Maintain());
+        EXPECT_EQ(ObjectLogStoreTestPeer::Backoff(*log), std::chrono::milliseconds(delay));
+        ObjectLogStoreTestPeer::HoldRetry(*log);
+        ASSERT_TRUE(log->Maintain());
+        EXPECT_EQ(CollectRemoved(*objects, 1), 1);
+        ExpectRemoved(*storage, space, retry);
+      }
+      // Start's final LeaveDraining resets the backoff before the next plan.
+      objects->EnterDraining();
+      objects->LeaveDraining();
+      ASSERT_TRUE(log->Maintain());
+      EXPECT_FALSE(ObjectLogStoreTestPeer::Blocked(*log));
+      EXPECT_EQ(ObjectLogStoreTestPeer::Backoff(*log), std::chrono::milliseconds(0));
+      ASSERT_TRUE(log->Maintain());
+      ASSERT_TRUE(log->Maintain());
+      ASSERT_TRUE(log->Maintain());
+      EXPECT_EQ(ObjectLogStoreTestPeer::Backoff(*log), std::chrono::milliseconds(50));
+      ObjectLogStoreTestPeer::HoldRetry(*log);
+      ASSERT_TRUE(log->Maintain());
+      EXPECT_EQ(CollectRemoved(*objects, 1), 1);
+    }
+    EXPECT_EQ(log->Entries(1, 7), entries);
+    EXPECT_FALSE(storage->State().error_);
+    EXPECT_FALSE(storage->State().object_error_);
+    EXPECT_FALSE(RaftObjectStorageTestPeer::RecordedError(*objects));
+    EXPECT_FALSE(DistributedNodeTestPeer::FatalError(*node));
+    EXPECT_EQ(storage->State().phase_, NodeStoragePhase::Serving);
+    EXPECT_EQ(node->HandleRequest(ClientStatusRequestV1{1, true}).status_, ClientResponseStatus::OK);
+    // Foreground append still fits a single hole while relocation is blocked.
+    const auto before_foreground = RaftObjectStorageTestPeer::NextObject(*objects);
+    entries.push_back({1, 8, 1, EntryType::NOOP, {}});
+    log->Replace(8, {entries.back()});
+    EXPECT_EQ(log->Entries(1, 8), entries);
+    EXPECT_FALSE(log->Maintain());
+    EXPECT_EQ(RaftObjectStorageTestPeer::NextObject(*objects), before_foreground);
+    // Free external blockers to join holes into a run larger than the rewrite.
+    remove(3);
+    remove(5);
+    remove(7);
+    EXPECT_GT(storage->Usage().data_.free_bytes_, initial_free);
+    RaftObjectStorageTestPeer::Chunk(*objects, 4 * unit);
+    ASSERT_TRUE(log->Maintain());  // Immediate retry despite the held deadline.
+    ASSERT_TRUE(ObjectLogStoreTestPeer::Active(*log));
+    for (int turn = 0; turn < 10 && ObjectLogStoreTestPeer::Active(*log); ++turn) log->Maintain();
+    EXPECT_FALSE(ObjectLogStoreTestPeer::Active(*log));
+    EXPECT_FALSE(ObjectLogStoreTestPeer::Blocked(*log));
+    EXPECT_EQ(ObjectLogStoreTestPeer::Backoff(*log), std::chrono::milliseconds(0));
+    EXPECT_EQ(log->Entries(1, 8), entries);
+    EXPECT_EQ(CollectRemoved(*objects, owned), owned);
+    EXPECT_EQ(RaftObjectStorageTestPeer::Owned(*objects), 1);
+    EXPECT_FALSE(storage->State().error_);
+    EXPECT_FALSE(storage->State().object_error_);
+    node->Stop();
+  }
+}
+
+TEST(FinalPerformanceTest, R1LayoutRejectedMaintenanceKeepsClientWritesAvailable) {
+  auto port = []() -> uint16_t {
+    const int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) throw std::runtime_error("socket");
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) != 0) {
+      close(fd);
+      throw std::runtime_error("bind");
+    }
+    socklen_t size = sizeof(address);
+    if (getsockname(fd, reinterpret_cast<sockaddr *>(&address), &size) != 0) {
+      close(fd);
+      throw std::runtime_error("getsockname");
+    }
+    close(fd);
+    return ntohs(address.sin_port);
+  };
+  RetirementFixture f;
+  const auto unit = f.config.deployment_.storage_.objects_->allocator_.allocation_bytes_;
+  const auto space = f.config.deployment_.space_;
+  f.config.deployment_.storage_.objects_->allocator_.max_extents_ = 1;
+  f.config.deployment_.storage_.transactions_->deferred_max_bytes_ = 0;
+  f.config.layout_.regions_[2] = *StorageByteRange::Create(f.config.layout_.regions_[2].Offset(), 128 * unit);
+  {
+    auto storage = OpenStorage(f);
+    RaftObjectStorage::Create(storage, space, f.config.deployment_.raft_);
+    storage->Close();
+  }
+  const std::array<uint16_t, 3> raft_ports{port(), port(), port()};
+  const std::array<uint16_t, 3> client_ports{port(), port(), port()};
+  auto config = [&](NodeId id) {
+    auto cfg = RetirementNodeConfig(f);
+    cfg.node_id_ = id;
+    cfg.group_id_ = "r1-layout";
+    cfg.data_directory_ = f.root / ("member-" + std::to_string(id));
+    cfg.raft_listen_ = {"127.0.0.1", raft_ports[id - 1]};
+    cfg.client_listen_ = {"127.0.0.1", client_ports[id - 1]};
+    cfg.peers_.clear();
+    for (NodeId peer = 1; peer <= 3; ++peer)
+      if (peer != id) cfg.peers_[peer] = {{"127.0.0.1", raft_ports[peer - 1]}, {"127.0.0.1", client_ports[peer - 1]}};
+    cfg.tick_interval_ms_ = 5;
+    cfg.heartbeat_interval_ms_ = 25;
+    cfg.election_timeout_min_ms_ = id == 1 ? 80 : 600;
+    cfg.election_timeout_max_ms_ = id == 1 ? 140 : 900;
+    if (id != 1) cfg.object_storage_.reset();
+    return cfg;
+  };
+  auto node = DistributedNode::Open(config(1));
+  auto peer2 = DistributedNode::Open(config(2));
+  auto peer3 = DistributedNode::Open(config(3));
+  auto storage = DistributedNodeTestPeer::Storage(*node);
+  auto objects = DistributedNodeTestPeer::Objects(*node);
+  auto log = RaftObjectStorageTestPeer::Log(*objects);
+  peer2->Start();
+  peer3->Start();
+  node->Start();
+  ASSERT_TRUE(AwaitRetirement([&] { return node->HandleRequest(ClientStatusRequestV1{1}).leader_ready_; }));
+  storage->SetStoreMaintenance({});
+  ASSERT_EQ(node->HandleRequest(ClientWriteRequestV1{92, 1, "CREATE TABLE r1(id int PRIMARY KEY, v varchar(2048));"})
+                .status_, ClientResponseStatus::COMMITTED);
+  // ObjectSnapshotStore retains 2 snapshots (previous + latest). Three snapshots
+  // advance OldestRetained() to K2 inside the live segment, leaving a sub-unit
+  // dead prefix (~2.6 KiB in unit 0) while K2+1..K3 span 5 mapped units and
+  // rewrite cleanly into 4 units.
+  const auto k1 = log->Last();
+  ASSERT_TRUE(AwaitRetirement([&] { return DistributedNodeTestPeer::RequestSnapshot(*node); }));
+  ASSERT_TRUE(AwaitRetirement([&] { return DistributedNodeTestPeer::SnapshotFinished(*node, k1); }));
+  for (uint64_t i = 0; i < 2; ++i) {
+    const auto sql = "INSERT INTO r1 VALUES (" + std::to_string(i) + ", '" + std::string(1100, 'p') + "');";
+    ASSERT_EQ(node->HandleRequest(ClientWriteRequestV1{92, i + 2, sql}).status_, ClientResponseStatus::COMMITTED);
+  }
+  const auto k2 = log->Last();
+  ASSERT_TRUE(AwaitRetirement([&] { return DistributedNodeTestPeer::RequestSnapshot(*node); }));
+  ASSERT_TRUE(AwaitRetirement([&] { return DistributedNodeTestPeer::SnapshotFinished(*node, k2); }));
+  for (uint64_t i = 2; i < 13; ++i) {
+    const auto sql = "INSERT INTO r1 VALUES (" + std::to_string(i) + ", '" + std::string(1100, 'x') + "');";
+    ASSERT_EQ(node->HandleRequest(ClientWriteRequestV1{92, i + 2, sql}).status_, ClientResponseStatus::COMMITTED);
+  }
+  const auto k3 = log->Last();
+  ASSERT_TRUE(AwaitRetirement([&] { return DistributedNodeTestPeer::RequestSnapshot(*node); }));
+  ASSERT_TRUE(AwaitRetirement([&] { return DistributedNodeTestPeer::SnapshotFinished(*node, k3); }));
+  // Reclaim any superseded COW units before packing fillers so background GC
+  // cannot later coalesce a hole beyond 2 units.
+  for (int pass = 0; pass < 4; ++pass) {
+    std::promise<void> gc_done;
+    storage->SetStoreMaintenance([&] { gc_done.set_value(); });
+    ASSERT_EQ(gc_done.get_future().wait_for(std::chrono::seconds(3)), std::future_status::ready);
+    storage->SetStoreMaintenance({});
+  }
+  const auto old_entries = ObjectLogStoreTestPeer::ReadAll(*log);
+  uint64_t encoded = 0;
+  for (const auto &entry : old_entries) encoded += 9 + LogCodec::Encode(entry).size();
+  ASSERT_GT(encoded, 2 * unit);
+  ASSERT_LE(encoded, f.config.deployment_.raft_.io_chunk_bytes_);
+  std::vector<std::pair<ObjectKey, uint64_t>> fillers;
+  const auto count = storage->Usage().data_.free_bytes_ / unit;
+  ASSERT_GE(count, 30);
+  for (uint64_t i = 0; i < count; ++i) {
+    ObjectKey key{space, 10000 + i};
+    Durable(storage->CreateObject(storage->Objects(), key, 0, ObjectSizeMode::Variable));
+    ObjectMutation write{ObjectOperation::Append, key, 0, ObjectSizeMode::Variable,
+                         std::vector<std::byte>(unit, std::byte{8})};
+    write.common_only_ = true;
+    ObjectTransaction transaction{{std::move(write)}, {}};
+    auto submission = storage->SubmitObjects(transaction);
+    ASSERT_EQ(submission.admission_, IOAdmission::Accepted);
+    submission.ticket_->Wait();
+    Durable(submission.ticket_->Result());
+    fillers.emplace_back(key, storage->Objects().Resolve(key, 0, unit).spans_.front().data_->allocation_);
+  }
+  auto release = [&](size_t i) {
+    const auto &[key, allocation] = fillers[i];
+    Durable(storage->RemoveObject(storage->Objects(), key));
+    const auto reclaimed = storage->ReclaimObject(storage->Objects(), key, allocation);
+    ASSERT_TRUE(reclaimed.commit_);
+    Durable(*reclaimed.commit_);
+    EXPECT_EQ(reclaimed.released_bytes_, unit);
+  };
+  // Real two-unit holes allow small foreground requests but cannot fit relocation.
+  for (size_t i = 0; i < fillers.size(); ++i) if (i % 3 != 2) release(i);
+  std::promise<void> maintained;
+  storage->SetStoreMaintenance([&] {
+    for (int round = 0; round < 16 && !ObjectLogStoreTestPeer::Blocked(*log); ++round) objects->Collect(4);
+    maintained.set_value();
+  });
+  ASSERT_EQ(maintained.get_future().wait_for(std::chrono::seconds(3)), std::future_status::ready);
+  storage->SetStoreMaintenance({});
+  ASSERT_TRUE(ObjectLogStoreTestPeer::Blocked(*log));
+  ObjectLogStoreTestPeer::HoldRetry(*log);
+  // Drain the retired failed candidate and any superseded snapshot body before
+  // verifying steady-state backoff prevents further candidate churn.
+  for (int round = 0; round < 16; ++round) objects->Collect(4);
+  ASSERT_TRUE(ObjectLogStoreTestPeer::Blocked(*log));
+  ObjectLogStoreTestPeer::HoldRetry(*log);
+  const auto next = RaftObjectStorageTestPeer::NextObject(*objects);
+  for (int turn = 0; turn < 100; ++turn) objects->Collect(1);
+  EXPECT_EQ(RaftObjectStorageTestPeer::NextObject(*objects), next);
+  EXPECT_EQ(ObjectLogStoreTestPeer::ReadAll(*log), old_entries);
+  ASSERT_EQ(node->HandleRequest(ClientStatusRequestV1{1, true}).status_, ClientResponseStatus::OK);
+  EXPECT_FALSE(DistributedNodeTestPeer::FatalError(*node));
+  EXPECT_FALSE(storage->State().error_);
+  EXPECT_FALSE(storage->State().object_error_);
+  // Exercise the actual client -> leader -> quorum commit -> business apply path.
+  ASSERT_EQ(node->HandleRequest(ClientWriteRequestV1{92, 15, "UPDATE r1 SET v = 'after' WHERE id = 0;"}).status_,
+            ClientResponseStatus::COMMITTED);
+  const auto after_write = ObjectLogStoreTestPeer::ReadAll(*log);
+  ASSERT_GT(after_write.size(), old_entries.size());
+  EXPECT_TRUE(std::equal(old_entries.begin(), old_entries.end(), after_write.begin()));
+  for (size_t i = 2; i < 27; i += 3) release(i);
+  ASSERT_TRUE(AwaitRetirement([&] {
+    objects->Collect(1);
+    return !ObjectLogStoreTestPeer::Blocked(*log);
+  }));
+  EXPECT_EQ(ObjectLogStoreTestPeer::ReadAll(*log), after_write);
+  EXPECT_EQ(ObjectLogStoreTestPeer::Backoff(*log), std::chrono::milliseconds(0));
+  EXPECT_FALSE(storage->State().error_);
+  EXPECT_FALSE(storage->State().object_error_);
+  EXPECT_EQ(node->HandleRequest(ClientStatusRequestV1{1, true}).status_, ClientResponseStatus::OK);
+  node->Stop();
+  peer2->Stop();
+  peer3->Stop();
+}
 
 TEST(FinalPerformanceTest, RetirementCancelAcceptedBeforeJournalThenDraining) {
   for (bool built : {false, true}) {

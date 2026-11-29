@@ -26,6 +26,7 @@ struct ObjectLogStore::Cleaning {
   uint64_t generation_, base_, object_{0};
   size_t first_;
   size_t written_{0};
+  uint64_t initial_free_bytes_{0};
   Step step_{Step::Read};
 };
 ObjectLogStore::~ObjectLogStore() = default;
@@ -305,8 +306,28 @@ void ObjectLogStore::Replace(uint64_t from, const std::vector<ReplicatedLogEntry
     std::rethrow_exception(error);
   }
 }
+void ObjectLogStore::ResetRelocationBackoff() {
+  relocation_blocked_epoch_.reset();
+  relocation_initial_free_bytes_ = 0;
+  relocation_had_partial_write_ = false;
+  relocation_backoff_ = std::chrono::milliseconds(0);
+  relocation_retry_after_ = {};
+}
 auto ObjectLogStore::PlanCleaning() -> std::unique_ptr<Cleaning> {
   // Called under the log mutex; only metadata inspection/preflight, no body IO.
+  const auto reset_epoch = storage_->relocation_reset_epoch_.load(std::memory_order_acquire);
+  if (relocation_reset_epoch_ != reset_epoch) {
+    ResetRelocationBackoff();
+    relocation_reset_epoch_ = reset_epoch;
+  }
+  if (relocation_blocked_epoch_ && std::chrono::steady_clock::now() < relocation_retry_after_) {
+    // Reclaiming our own partial candidate advances the epoch too. Only an
+    // increase beyond the pre-job free space proves external progress then.
+    const bool released = relocation_had_partial_write_
+                              ? storage_->storage_->Usage().data_.free_bytes_ > relocation_initial_free_bytes_
+                              : storage_->storage_->DataFreeEpoch() != *relocation_blocked_epoch_;
+    if (!released) return {};
+  }
   if (segments_.empty() || index_.empty() || storage_->owned_objects_ >= storage_->options_.max_owned_objects_)
     return {};
   const auto view = storage_->storage_->Objects();
@@ -366,6 +387,7 @@ auto ObjectLogStore::PlanCleaning() -> std::unique_ptr<Cleaning> {
   if (!account->Reserve(bytes, false)) return {};
   ResourceCharge charge(account, bytes, false);
   auto job = std::make_unique<Cleaning>();
+  job->initial_free_bytes_ = storage_->storage_->Usage().data_.free_bytes_;
   job->memory_ = std::move(charge);
   job->generation_ = generation_;
   job->base_ = base_;
@@ -430,6 +452,7 @@ auto ObjectLogStore::Maintain() -> bool {
     segments_.swap(job.segments_);
     index_.swap(job.index_);
     ++generation_;
+    ResetRelocationBackoff();
     cleaning_.reset();
     return true;
   }
@@ -475,8 +498,14 @@ auto ObjectLogStore::Maintain() -> bool {
         if (result != RaftObjectStorage::TryCommitResult::Durable) return false;
         job.step_ = Cleaning::Step::Publish;
       } catch (const AllocationError &e) {
-        if (e.Code() != AllocationErrorCode::NoSpace) throw;
+        if (e.Code() != AllocationErrorCode::NoSpace && !e.IsLayoutRejected()) throw;
         job.step_ = Cleaning::Step::Retire;  // Optional relocation lacks staging space.
+        relocation_blocked_epoch_ = storage_->storage_->DataFreeEpoch();
+        relocation_initial_free_bytes_ = job.initial_free_bytes_;
+        relocation_had_partial_write_ = job.written_ > 0;
+        relocation_backoff_ = std::min(std::chrono::milliseconds(5000),
+                                     std::max(std::chrono::milliseconds(50), relocation_backoff_ * 2));
+        relocation_retry_after_ = std::chrono::steady_clock::now() + relocation_backoff_;
       } catch (const MetadataError &e) {
         if (e.Code() != MetadataErrorCode::ResourceUnavailable || !e.IsTransientSpace()) throw;
         job.step_ = Cleaning::Step::Retire;  // Optional relocation lacks transient metadata/WAL space.

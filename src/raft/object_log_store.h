@@ -1,4 +1,5 @@
 #pragma once
+#include <chrono>
 #include <mutex>
 #include <vector>
 #include "raft/object_storage.h"
@@ -23,6 +24,7 @@ class ObjectLogStore {
   uint64_t base_{0}, base_term_{0}, commit_{0};
 
  private:
+  friend class ObjectLogStoreTestPeer;
   friend class LogStore;  // Recovery candidate is attached only after LogStore validates its base.
   struct Segment {
     uint64_t object_, begin_, end_;
@@ -32,6 +34,7 @@ class ObjectLogStore {
   };
   struct Cleaning;
   auto PlanCleaning() -> std::unique_ptr<Cleaning>;
+  void ResetRelocationBackoff();
   auto ReadEntry(const Location &location, const std::vector<Segment> &segments) const -> ReplicatedLogEntry;
   void Publish(std::vector<Segment> segments, std::vector<Location> index, uint64_t base, uint64_t term);
   auto Controls(const std::vector<Segment> &segments, size_t entries, uint64_t base, uint64_t term)
@@ -44,5 +47,11 @@ class ObjectLogStore {
   std::shared_ptr<std::mutex> mutex_;
   std::unique_ptr<Cleaning> cleaning_;
   size_t clean_cursor_{0};
+  std::optional<uint64_t> relocation_blocked_epoch_;
+  uint64_t relocation_initial_free_bytes_{0};
+  bool relocation_had_partial_write_{false};
+  std::chrono::milliseconds relocation_backoff_{0};
+  std::chrono::steady_clock::time_point relocation_retry_after_{};
+  uint64_t relocation_reset_epoch_{0};
 };
 }  // namespace bustub

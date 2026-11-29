@@ -610,6 +610,11 @@ auto NodeStorage::Usage() -> NodeStorageUsage {
   auto call = impl_->Acquire(true);
   return {call.context_->objects_->allocator_->Usage(), call.context_->metadata_->CacheStatus()};
 }
+auto NodeStorage::DataFreeEpoch() const noexcept -> uint64_t {
+  std::lock_guard lock(impl_->mutex_);
+  const auto &context = impl_->context_;
+  return context && context->objects_ ? context->objects_->allocator_->FreeEpoch() : 0;
+}
 auto NodeStorage::Writeback(size_t max_pages) -> MetadataWritebackResult {
   auto call = impl_->Acquire();
   try {

@@ -176,10 +176,12 @@ void RaftObjectStorage::Commit(ObjectTransaction transaction) {
 }
 void RaftObjectStorage::EnterDraining() { draining_depth_.fetch_add(1); }
 void RaftObjectStorage::LeaveDraining() {
-  if (draining_depth_.fetch_sub(1) == 0) {
+  const auto depth = draining_depth_.fetch_sub(1);
+  if (depth == 0) {
     draining_depth_.fetch_add(1);
     throw std::logic_error("unbalanced Raft storage drain");
   }
+  if (depth == 1) relocation_reset_epoch_.fetch_add(1, std::memory_order_release);
 }
 auto RaftObjectStorage::TryCommitDetailed(ObjectTransaction transaction) -> TrySubmission {
   {

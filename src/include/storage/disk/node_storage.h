@@ -109,6 +109,7 @@ class NodeStorage {
   void WaitForRetry(const std::atomic<bool> *cancelled = nullptr) const;
   /** Operational counters, sampled under component locks; no device IO. */
   auto Usage() -> NodeStorageUsage;
+  auto DataFreeEpoch() const noexcept -> uint64_t;
   /** Shared assembly dependency for page caches and Raft work. May be absent. */
   auto MemoryBudget() const -> std::shared_ptr<ResourceBudget>;
   /** One Store owner joins the existing bounded GC role. Empty detaches and
