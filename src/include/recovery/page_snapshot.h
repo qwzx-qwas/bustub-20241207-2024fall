@@ -2,9 +2,14 @@
 #pragma once
 #include <array>
 #include <optional>
+#include <stdexcept>
 #include "common/config.h"
 #include "recovery/snapshot_stream.h"
 namespace bustub {
+class PageSnapshotFormatError : public std::runtime_error {
+ public:
+  using std::runtime_error::runtime_error;
+};
 inline constexpr std::array<std::byte, 8> PAGE_SNAPSHOT_MAGIC{std::byte{'B'}, std::byte{'S'}, std::byte{'P'},
                                                               std::byte{'A'}, std::byte{'G'}, std::byte{'E'},
                                                               std::byte{'0'}, std::byte{'1'}};

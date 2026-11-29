@@ -421,8 +421,8 @@ auto ObjectSnapshotStore::BeginDelta(const RaftSnapshot &target, const RaftSnaps
 }
 
 auto ObjectSnapshotStore::StageDelta(const SnapshotChunk &chunk) -> SnapshotStageResult {
-  if (!download_ || !download_->delta_ || download_->delta_->session_ != chunk.delta_session_)
-    throw std::runtime_error("delta session is not accepted");
+  if (!download_ || download_->invalidated_ || !download_->delta_ || download_->delta_->session_ != chunk.delta_session_)
+    throw SnapshotProtocolError("delta session is not accepted");
   auto &d = *download_;
   auto &delta = *d.delta_;
   const auto &info = d.body_.info_;
@@ -442,10 +442,10 @@ auto ObjectSnapshotStore::StageDelta(const SnapshotChunk &chunk) -> SnapshotStag
         it->reuse_ != chunk.reuse_.has_value() ||
         (it->reuse_ ? it->source_ != chunk.reuse_->offset_
                     : storage_->Read(delta.scratch_, it->source_, size) != chunk.data_))
-      throw std::runtime_error("conflicting duplicate delta chunk");
+      throw SnapshotProtocolError("conflicting duplicate delta chunk");
     return {d.complete_ ? SnapshotStageStatus::DUPLICATE_COMPLETE : SnapshotStageStatus::IN_PROGRESS, d.received_};
   }
-  if (chunk.offset_ != d.received_ || d.complete_) throw std::runtime_error("out of order delta chunk");
+  if (chunk.offset_ != d.received_ || d.complete_) throw SnapshotProtocolError("out of order delta chunk");
   // Reserve the descriptor before durable IO; no acknowledged range can lack its in-memory source.
   if (delta.parts_.size() == delta.parts_.capacity()) {
     const auto limit = info.payload_size_ / BUSTUB_PAGE_SIZE;
@@ -453,16 +453,24 @@ auto ObjectSnapshotStore::StageDelta(const SnapshotChunk &chunk) -> SnapshotStag
   }
   const auto source = chunk.reuse_ ? chunk.reuse_->offset_ : delta.written_;
   if (!chunk.reuse_) {
-    storage_->Append(delta.scratch_, chunk.data_);
+    storage_->AppendCancelOnDrain(delta.scratch_, chunk.data_);
     delta.written_ += size;
   }
   delta.parts_.push_back({chunk.offset_, size, source, chunk.reuse_.has_value()});
-  d.received_ += size;
   if (chunk.done_) {
-    FinishDelta();
+    try {
+      FinishDelta();
+    } catch (...) {
+      // Never reuse descriptors or acknowledge the last range after partial assembly.
+      // The protocol owner cancels only nonfatal failures; storage faults propagate.
+      d.invalidated_ = true;
+      throw;
+    }
+    d.received_ += size;
     d.complete_ = true;
     return {SnapshotStageStatus::COMPLETE, d.received_};
   }
+  d.received_ += size;
   return {SnapshotStageStatus::IN_PROGRESS, d.received_};
 }
 
@@ -471,26 +479,28 @@ void ObjectSnapshotStore::FinishDelta() {
   auto &delta = *d.delta_;
   // The final object receives immutable mappings for scratch and base, without
   // another body copy or an expanded Common write into neighboring shared ranges.
-  storage_->Commit({{{ObjectOperation::Resize,
-                      storage_->Key(d.body_.object_),
-                      d.body_.info_.payload_size_,
-                      ObjectSizeMode::Variable,
-                      {}}},
-                    {}});
+  storage_->ResizeCancelOnDrain(d.body_.object_, d.body_.info_.payload_size_);
   for (const auto &part : delta.parts_) {
     const auto object = part.reuse_ ? delta.base_object_ : delta.scratch_;
     storage_->storage_->ShareObjectRangeBatched([this] { return storage_->storage_->Objects(); }, storage_->Key(object),
-                                                storage_->Key(d.body_.object_), part.source_, part.size_, part.offset_);
+                                                storage_->Key(d.body_.object_), part.source_, part.size_, part.offset_,
+                                                storage_->DrainingFlag());
   }
   const auto input = Source(d.body_);
-  if (Checksum(input) != d.body_.info_.payload_checksum_ ||
-      !ReadPageSnapshotDirectory(input, d.body_.info_.last_included_index_))
-    throw std::runtime_error("reconstructed delta snapshot checksum or format mismatch");
+  if (Checksum(input) != d.body_.info_.payload_checksum_)
+    throw SnapshotProtocolError("reconstructed delta snapshot checksum mismatch");
+  try {
+    if (!ReadPageSnapshotDirectory(input, d.body_.info_.last_included_index_))
+      throw SnapshotProtocolError("reconstructed delta snapshot format mismatch");
+  } catch (const PageSnapshotFormatError &error) {
+    throw SnapshotProtocolError(error.what());
+  }
   // Keep scratch readable until publication/cancellation so a repeated DATA can still be compared.
 }
 
 auto ObjectSnapshotStore::Stage(const SnapshotChunk &chunk) -> SnapshotStageResult {
   if (chunk.delta_session_ != 0) return StageDelta(chunk);
+  if (download_ && download_->invalidated_) throw SnapshotProtocolError("snapshot receive invalidated");
   if (chunk.reuse_) throw std::invalid_argument("reuse without a delta session");
   if (download_ && download_->delta_) Cancel(download_->body_.info_.snapshot_id_);
   if (chunk.snapshot_id_.empty() || chunk.snapshot_id_.size() > 256 ||
@@ -533,7 +543,7 @@ auto ObjectSnapshotStore::Stage(const SnapshotChunk &chunk) -> SnapshotStageResu
   if (chunk.offset_ < d.received_ || d.complete_) {
     if (chunk.offset_ > d.received_ || chunk.data_.size() > d.received_ - chunk.offset_ ||
         storage_->Read(d.body_.object_, chunk.offset_, chunk.data_.size()) != chunk.data_) {
-      throw std::runtime_error("conflicting duplicate snapshot chunk");
+      throw SnapshotProtocolError("conflicting duplicate snapshot chunk");
     }
     if (d.complete_) {
       return {SnapshotStageStatus::DUPLICATE_COMPLETE, d.received_};
@@ -543,14 +553,14 @@ auto ObjectSnapshotStore::Stage(const SnapshotChunk &chunk) -> SnapshotStageResu
       throw std::invalid_argument("out of order snapshot chunk");
     }
     if (!chunk.data_.empty()) {
-      storage_->Append(d.body_.object_, chunk.data_);
+      storage_->AppendCancelOnDrain(d.body_.object_, chunk.data_);
     }
     d.checksum_ = Crc32cExtend(d.checksum_, chunk.data_.data(), chunk.data_.size());
     d.received_ += chunk.data_.size();
   }
   if (chunk.done_) {
     if (d.received_ != info.payload_size_ || d.checksum_ != info.payload_checksum_) {
-      throw std::runtime_error("received snapshot checksum mismatch");
+      throw SnapshotProtocolError("received snapshot checksum mismatch");
     }
     d.complete_ = true;
     return {SnapshotStageStatus::COMPLETE, d.received_};
@@ -561,7 +571,7 @@ auto ObjectSnapshotStore::Stage(const SnapshotChunk &chunk) -> SnapshotStageResu
   return {SnapshotStageStatus::IN_PROGRESS, d.received_};
 }
 auto ObjectSnapshotStore::Staged(std::string_view id) const -> std::optional<RaftSnapshot> {
-  return download_ && download_->complete_ && download_->body_.info_.snapshot_id_ == id
+  return download_ && !download_->invalidated_ && download_->complete_ && download_->body_.info_.snapshot_id_ == id
              ? std::optional<RaftSnapshot>(download_->body_.info_)
              : std::nullopt;
 }

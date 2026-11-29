@@ -539,14 +539,14 @@ auto SnapshotStore::StageChunk(const SnapshotChunk &chunk) -> SnapshotStageResul
   }
   if (chunk.delta_session_ != 0 || chunk.reuse_) throw std::invalid_argument("file store does not accept delta chunks");
 
-  if (chunk.snapshot_id_.empty() || chunk.total_size_ > MAX_SNAPSHOT_BYTES || chunk.data_.size() > chunk.total_size_ ||
+  if (chunk.snapshot_id_.empty() || chunk.snapshot_id_.size() > 256 || chunk.total_size_ > MAX_SNAPSHOT_BYTES || chunk.data_.size() > chunk.total_size_ ||
       chunk.offset_ > chunk.total_size_ - chunk.data_.size() ||
       (chunk.last_included_index_ == 0 && chunk.last_included_term_ != 0)) {
-    throw std::runtime_error("invalid Raft snapshot chunk");
+    throw SnapshotProtocolError("invalid Raft snapshot chunk");
   }
   if (!download_.has_value() || download_->snapshot_id_ != chunk.snapshot_id_) {
     if (chunk.offset_ != 0) {
-      throw std::runtime_error("Raft snapshot download must start at offset zero");
+      throw SnapshotProtocolError("Raft snapshot download must start at offset zero");
     }
     if (storage_->Exists(download_path_)) {
       storage_->RemoveFile(download_path_);
@@ -564,17 +564,16 @@ auto SnapshotStore::StageChunk(const SnapshotChunk &chunk) -> SnapshotStageResul
   if (download.last_included_index_ != chunk.last_included_index_ ||
       download.last_included_term_ != chunk.last_included_term_ || download.total_size_ != chunk.total_size_ ||
       download.payload_checksum_ != chunk.payload_checksum_) {
-    throw std::runtime_error("Raft snapshot chunk metadata changed during download");
+    throw SnapshotProtocolError("Raft snapshot chunk metadata changed during download");
   }
   if (chunk.offset_ < download.received_size_ || download.complete_) {
-    const auto existing = storage_->ReadFileRange(download_path_, chunk.offset_, chunk.data_.size());
     if (chunk.offset_ > download.received_size_ || chunk.data_.size() > download.received_size_ - chunk.offset_ ||
-        existing != chunk.data_) {
-      throw std::runtime_error("conflicting duplicate Raft snapshot chunk");
+        storage_->ReadFileRange(download_path_, chunk.offset_, chunk.data_.size()) != chunk.data_) {
+      throw SnapshotProtocolError("conflicting duplicate Raft snapshot chunk");
     }
   } else {
     if (chunk.offset_ != download.received_size_) {
-      throw std::runtime_error("out-of-order Raft snapshot chunk");
+      throw SnapshotProtocolError("out-of-order Raft snapshot chunk");
     }
     storage_->AppendFileDurable(download_path_, chunk.data_);
     download.received_size_ += chunk.data_.size();
@@ -585,13 +584,13 @@ auto SnapshotStore::StageChunk(const SnapshotChunk &chunk) -> SnapshotStageResul
   if (chunk.done_) {
     if (download.received_size_ != download.total_size_ ||
         storage_->ChecksumFile(download_path_) != download.payload_checksum_) {
-      throw std::runtime_error("completed Raft snapshot download failed validation");
+      throw SnapshotProtocolError("completed Raft snapshot download failed validation");
     }
     download.complete_ = true;
     return {SnapshotStageStatus::COMPLETE, download.received_size_};
   }
   if (download.received_size_ == download.total_size_) {
-    throw std::runtime_error("final Raft snapshot chunk did not carry done=true");
+    throw SnapshotProtocolError("final Raft snapshot chunk did not carry done=true");
   }
   return {SnapshotStageStatus::IN_PROGRESS, download.received_size_};
 }

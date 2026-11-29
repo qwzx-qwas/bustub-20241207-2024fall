@@ -16,6 +16,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -23,6 +24,11 @@
 #include "recovery/snapshot_stream.h"
 
 namespace bustub {
+/** Invalid peer input; storage failures must retain their original exception type. */
+class SnapshotProtocolError : public std::runtime_error {
+ public:
+  using std::runtime_error::runtime_error;
+};
 class RaftObjectStorage;
 class ObjectSnapshotStore;
 class RaftStateMachine;
@@ -132,6 +138,7 @@ class SnapshotStore {
   void CancelStaged(std::string_view snapshot_id);
 
  private:
+  friend class SnapshotStoreTestPeer;
   struct Download {
     std::string snapshot_id_;
     uint64_t last_included_index_;

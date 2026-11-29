@@ -10,6 +10,7 @@
 
 #include "common/byte_codec.h"
 #include "raft/state_machine.h"
+#include "raft/snapshot_store.h"
 
 namespace bustub {
 namespace {
@@ -153,9 +154,16 @@ void KvStateMachine::ValidateSnapshot(const SnapshotInput &payload, uint64_t ind
 }
 void KvStateMachine::LoadSnapshot(const SnapshotInput &payload, uint64_t index) {
   if (payload.size_ > KV_MAX_SNAPSHOT_BYTES) {
-    throw std::runtime_error("KV snapshot exceeds teaching-state limit");
+    throw SnapshotProtocolError("KV snapshot exceeds teaching-state limit");
   }
-  InstallSnapshot(payload.Read(0, payload.size_), index);
+  // Read outside the parser boundary: IO faults must never become a peer NACK.
+  const auto bytes = payload.Read(0, payload.size_);
+  try {
+    InstallSnapshot(bytes, index);
+  } catch (const std::runtime_error &error) {
+    // InstallSnapshot only parses the in-memory image, including ByteReader bounds.
+    throw SnapshotProtocolError(error.what());
+  }
 }
 void KvStateMachine::CreateSnapshotFile(const std::filesystem::path &path) const {
   PosixDurableStorage storage;

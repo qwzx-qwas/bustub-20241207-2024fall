@@ -179,14 +179,19 @@ auto RaftObjectStorage::HasCandidateBudget() const noexcept -> bool {
 }
 void RaftObjectStorage::SetSnapshotQuotaDeferred(bool deferred) noexcept { snapshot_quota_deferred_.store(deferred); }
 auto RaftObjectStorage::SnapshotQuotaDeferred() const noexcept -> bool { return snapshot_quota_deferred_.load(); }
-void RaftObjectStorage::EnterDraining() { draining_depth_.fetch_add(1); }
+void RaftObjectStorage::EnterDraining() {
+  std::lock_guard lock(draining_mutex_);
+  if (draining_depth_ == UINT32_MAX) throw std::overflow_error("Raft storage draining depth overflow");
+  ++draining_depth_;
+  draining_flag_.store(true);
+}
 void RaftObjectStorage::LeaveDraining() {
-  const auto depth = draining_depth_.fetch_sub(1);
-  if (depth == 0) {
-    draining_depth_.fetch_add(1);
-    throw std::logic_error("unbalanced Raft storage drain");
+  std::lock_guard lock(draining_mutex_);
+  if (draining_depth_ == 0) throw std::logic_error("unbalanced Raft storage drain");
+  if (--draining_depth_ == 0) {
+    draining_flag_.store(false);
+    relocation_reset_epoch_.fetch_add(1, std::memory_order_release);
   }
-  if (depth == 1) relocation_reset_epoch_.fetch_add(1, std::memory_order_release);
 }
 auto RaftObjectStorage::TryCommitDetailed(ObjectTransaction transaction) -> TrySubmission {
   {
@@ -406,6 +411,50 @@ void RaftObjectStorage::Append(uint64_t object, const std::vector<std::byte> &by
     Commit({{{ObjectOperation::Append, Key(object), 0, ObjectSizeMode::Variable, std::move(part)}}, {}});
     offset += size;
   }
+}
+// Receive-only path. TryCommitDetailed waits for the real terminal disposition,
+// including when cancellation races with Journal admission.
+void RaftObjectStorage::CommitCancelOnDrain(ObjectTransaction transaction) {
+  for (;;) {
+    const auto result = TryCommitDetailed(transaction);
+    if (result.result_ == TryCommitResult::Durable) return;
+    if (result.result_ != TryCommitResult::NotAdmitted) {
+      if (result.error_) std::rethrow_exception(result.error_);
+      throw std::runtime_error("snapshot receive commit failed");
+    }
+    // A concurrent node-storage fault takes precedence over normal shutdown.
+    const auto state = storage_->State();
+    if (const auto error = state.error_ ? state.error_ : state.object_error_) std::rethrow_exception(error);
+    if (IsDraining()) throw ObjectRetryCancelled();
+    if (state.phase_ != NodeStoragePhase::Serving) {
+      if (result.error_) std::rethrow_exception(result.error_);
+      throw MetadataError(MetadataErrorCode::NotReady, "Raft object submission stopped");
+    }
+    if (result.error_) {
+      try {
+        std::rethrow_exception(result.error_);
+      } catch (const MetadataCommitBusy &) {
+      } catch (const ObjectIOBusy &) {
+      } catch (const AllocationError &e) {
+        if (e.Code() != AllocationErrorCode::Busy) throw;
+      } catch (const ObjectReferenceError &e) {
+        if (e.Code() != ObjectReferenceErrorCode::Busy) throw;
+      }
+    }
+    storage_->WaitForRetry(DrainingFlag());
+  }
+}
+void RaftObjectStorage::AppendCancelOnDrain(uint64_t object, const std::vector<std::byte> &bytes) {
+  for (size_t offset = 0; offset < bytes.size();) {
+    const auto size = std::min<uint64_t>(options_.io_chunk_bytes_, bytes.size() - offset);
+    std::vector<std::byte> part(bytes.begin() + static_cast<ptrdiff_t>(offset),
+                                bytes.begin() + static_cast<ptrdiff_t>(offset + size));
+    CommitCancelOnDrain({{{ObjectOperation::Append, Key(object), 0, ObjectSizeMode::Variable, std::move(part)}}, {}});
+    offset += size;
+  }
+}
+void RaftObjectStorage::ResizeCancelOnDrain(uint64_t object, uint64_t size) {
+  CommitCancelOnDrain({{{ObjectOperation::Resize, Key(object), size, ObjectSizeMode::Variable, {}}}, {}});
 }
 auto RaftObjectStorage::TryAppend(uint64_t object, const std::vector<std::byte> &bytes, size_t &offset)
     -> TryCommitResult {

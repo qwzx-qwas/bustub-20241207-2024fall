@@ -55,7 +55,8 @@ class RaftObjectStorage {
   auto SnapshotQuotaDeferred() const noexcept -> bool;
   void EnterDraining();
   void LeaveDraining();
-  auto IsDraining() const noexcept -> bool { return draining_depth_.load() > 0; }
+  auto IsDraining() const noexcept -> bool { return draining_flag_.load(); }
+  auto DrainingFlag() const noexcept -> const std::atomic<bool> * { return &draining_flag_; }
 
  private:
   friend class RaftObjectStorageTestPeer;
@@ -83,6 +84,9 @@ class RaftObjectStorage {
   auto Own(uint64_t object, uint64_t kind, uint64_t status) -> ObjectControlMutation;
   auto Lease(uint64_t object) -> std::shared_ptr<void>;
   void Append(uint64_t object, const std::vector<std::byte> &bytes);
+  void CommitCancelOnDrain(ObjectTransaction transaction);
+  void AppendCancelOnDrain(uint64_t object, const std::vector<std::byte> &bytes);
+  void ResizeCancelOnDrain(uint64_t object, uint64_t size);
   auto TryAppend(uint64_t object, const std::vector<std::byte> &bytes, size_t &offset) -> TryCommitResult;
   auto Read(uint64_t object, uint64_t offset, size_t size) -> std::vector<std::byte>;
   void AttachLog(const std::shared_ptr<ObjectLogStore> &log);
@@ -96,7 +100,9 @@ class RaftObjectStorage {
   uint64_t next_object_{16};
   std::atomic<size_t> owned_objects_{0};
   std::atomic<bool> snapshot_quota_deferred_{false};
-  std::atomic<uint32_t> draining_depth_{0};
+  std::mutex draining_mutex_;
+  uint32_t draining_depth_{0};
+  std::atomic<bool> draining_flag_{false};
   std::atomic<uint64_t> relocation_reset_epoch_{0};  // Restart resets optional log relocation backoff.
   std::atomic<size_t> in_flight_try_commits_{0};
   std::atomic<size_t> in_flight_metadata_waits_{0};

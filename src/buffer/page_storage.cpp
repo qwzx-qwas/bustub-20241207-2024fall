@@ -319,60 +319,66 @@ auto ObjectPageStorage::Capture(uint64_t next_page, std::optional<std::vector<pa
   return capture;
 }
 auto ObjectPageStorage::Clone(std::shared_ptr<NodeStorage> storage, const ObjectPageCapture &capture,
-                              const std::atomic<bool> *cancelled)
+                              const std::atomic<bool> *cancelled, std::function<void(uint64_t)> on_abandoned)
     -> std::shared_ptr<ObjectPageStorage> {
   auto result = Create(storage, capture.options_, cancelled);
-  result->EnsurePages(capture.next_, cancelled);
-  // Range construction owns batching; a sparse source is scanned by mappings.
-  for (uint64_t n = 1; n <= capture.objects_; ++n) {
-    const ObjectKey source{capture.space_, n}, destination{result->Space(), n};
-    const auto described = RetryAdmission(*storage, [&] { return capture.view_.Describe(source); }, cancelled);
-    const auto size =
-        std::min<uint64_t>(described.size_,
-                           capture.next_ > (n - 1) * capture.options_.pages_per_object_
-                               ? (capture.next_ - (n - 1) * capture.options_.pages_per_object_) * BUSTUB_PAGE_SIZE
-                               : 0);
-    for (uint64_t offset = 0; offset < size;) {
-      const auto resolved =
-          RetryAdmission(*storage, [&] { return capture.view_.Resolve(source, offset, size - offset); }, cancelled);
-      if (resolved.spans_.empty()) throw std::runtime_error("clone mapping made no progress");
-      for (const auto &span : resolved.spans_) {
-        if (!span.data_) continue;
-        if (!capture.pages_) {
-          storage->ShareObjectRangeBatched([&capture] { return capture.view_; }, source, destination, span.offset_,
-                                           span.size_, span.offset_, cancelled);
-          continue;
+  try {
+    result->EnsurePages(capture.next_, cancelled);
+    // Range construction owns batching; a sparse source is scanned by mappings.
+    for (uint64_t n = 1; n <= capture.objects_; ++n) {
+      const ObjectKey source{capture.space_, n}, destination{result->Space(), n};
+      const auto described = RetryAdmission(*storage, [&] { return capture.view_.Describe(source); }, cancelled);
+      const auto size =
+          std::min<uint64_t>(described.size_,
+                             capture.next_ > (n - 1) * capture.options_.pages_per_object_
+                                 ? (capture.next_ - (n - 1) * capture.options_.pages_per_object_) * BUSTUB_PAGE_SIZE
+                                 : 0);
+      for (uint64_t offset = 0; offset < size;) {
+        const auto resolved =
+            RetryAdmission(*storage, [&] { return capture.view_.Resolve(source, offset, size - offset); }, cancelled);
+        if (resolved.spans_.empty()) throw std::runtime_error("clone mapping made no progress");
+        for (const auto &span : resolved.spans_) {
+          if (!span.data_) continue;
+          if (!capture.pages_) {
+            storage->ShareObjectRangeBatched([&capture] { return capture.view_; }, source, destination, span.offset_,
+                                             span.size_, span.offset_, cancelled);
+            continue;
+          }
+          const auto first = (n - 1) * capture.options_.pages_per_object_;
+          auto page =
+              std::lower_bound(capture.pages_->begin(), capture.pages_->end(), first + span.offset_ / BUSTUB_PAGE_SIZE);
+          while (page != capture.pages_->end()) {
+            const auto begin = (static_cast<uint64_t>(*page) - first) * BUSTUB_PAGE_SIZE;
+            if (begin >= span.offset_ + span.size_) break;
+            auto last = page + 1;
+            while (last != capture.pages_->end() && *last == *(last - 1) + 1 &&
+                   (static_cast<uint64_t>(*last) - first) * BUSTUB_PAGE_SIZE < span.offset_ + span.size_)
+              ++last;
+            const auto start = std::max(begin, span.offset_);
+            const auto stop = std::min<uint64_t>((static_cast<uint64_t>(*(last - 1)) - first + 1) * BUSTUB_PAGE_SIZE,
+                                                 span.offset_ + span.size_);
+            storage->ShareObjectRangeBatched([&capture] { return capture.view_; }, source, destination, start,
+                                             stop - start, start, cancelled);
+            page = last;
+          }
         }
-        const auto first = (n - 1) * capture.options_.pages_per_object_;
-        auto page =
-            std::lower_bound(capture.pages_->begin(), capture.pages_->end(), first + span.offset_ / BUSTUB_PAGE_SIZE);
-        while (page != capture.pages_->end()) {
-          const auto begin = (static_cast<uint64_t>(*page) - first) * BUSTUB_PAGE_SIZE;
-          if (begin >= span.offset_ + span.size_) break;
-          auto last = page + 1;
-          while (last != capture.pages_->end() && *last == *(last - 1) + 1 &&
-                 (static_cast<uint64_t>(*last) - first) * BUSTUB_PAGE_SIZE < span.offset_ + span.size_)
-            ++last;
-          const auto start = std::max(begin, span.offset_);
-          const auto stop = std::min<uint64_t>((static_cast<uint64_t>(*(last - 1)) - first + 1) * BUSTUB_PAGE_SIZE,
-                                               span.offset_ + span.size_);
-          storage->ShareObjectRangeBatched([&capture] { return capture.view_; }, source, destination, start,
-                                           stop - start, start, cancelled);
-          page = last;
-        }
+        offset = resolved.spans_.back().offset_ + resolved.spans_.back().size_;
       }
-      offset = resolved.spans_.back().offset_ + resolved.spans_.back().size_;
     }
-  }
-  uint64_t cursor = 1;
-  for (;;) {
-    const auto entries =
-        RetryAdmission(*storage, [&] { return capture.view_.Controls({capture.space_, 0}, cursor, 1); }, cancelled);
-    if (entries.empty()) break;
-    const auto &e = entries.front();
-    ObjectTransaction tx{{}, {{{result->Space(), 0}, e.item_, std::vector<std::byte>{std::byte{1}, std::byte{2}}}}};
-    Submit(*storage, tx, cancelled);
-    cursor = e.item_ + 1;
+    uint64_t cursor = 1;
+    for (;;) {
+      const auto entries =
+          RetryAdmission(*storage, [&] { return capture.view_.Controls({capture.space_, 0}, cursor, 1); }, cancelled);
+      if (entries.empty()) break;
+      const auto &e = entries.front();
+      ObjectTransaction tx{{}, {{{result->Space(), 0}, e.item_, std::vector<std::byte>{std::byte{1}, std::byte{2}}}}};
+      Submit(*storage, tx, cancelled);
+      cursor = e.item_ + 1;
+    }
+  } catch (...) {
+    // Create returned only after descriptor and registry became durable.
+    if (on_abandoned) on_abandoned(result->Space());
+    throw;
   }
   return result;
 }

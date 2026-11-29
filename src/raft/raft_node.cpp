@@ -921,20 +921,28 @@ auto RaftNode::Handle(NodeId from, const InstallSnapshotRequest &request) -> Ope
     co_return;  // Busy admission is retried by the sender; there is no unbounded pending queue.
   }
 
-  const auto staged_result = co_await Slow([&]() -> std::optional<SnapshotStageResult> {
-    try {
+  std::optional<SnapshotStageResult> staged_result;
+  bool cancelled = false;
+  try {
+    staged_result = co_await Slow([&] {
       return snapshot_store_->StageChunk({request.snapshot_id_, request.last_included_index_,
                                           request.last_included_term_, request.offset_, request.total_size_,
                                           request.payload_checksum_, request.done_, request.data_,
                                           request.delta_session_, request.reuse_});
-    } catch (const std::exception &) {
-      snapshot_store_->CancelStaged(request.snapshot_id_);
-      return std::nullopt;
-    }
-  });
+    });
+  } catch (const ObjectRetryCancelled &) {
+    if (!draining_) throw;
+    cancelled = true;
+  } catch (const SnapshotProtocolError &) {
+    // Peer input can be rejected without poisoning local storage.
+  } catch (const std::invalid_argument &) {
+  }
+  // Every other exception propagates without touching candidate ownership.
   if (!staged_result) {
+    co_await Slow([&] { snapshot_store_->CancelStaged(request.snapshot_id_); return true; });
     incoming_delta_.reset();
-    Send(from, InstallSnapshotResponse{hard_state_.current_term_, request.request_id_, false, false, false, 0, 0});
+    if (!cancelled)
+      Send(from, InstallSnapshotResponse{hard_state_.current_term_, request.request_id_, false, false, false, 0, 0});
     co_return;
   }
   const auto stage = *staged_result;
@@ -987,7 +995,10 @@ auto RaftNode::Handle(NodeId from, const InstallSnapshotRequest &request) -> Ope
       [&]() -> std::unique_ptr<PreparedSnapshot> {
         try {
           return state_machine_->PrepareSnapshot(*staged_payload, staged->last_included_index_);
-        } catch (const std::exception &) {
+        } catch (const SnapshotProtocolError &) {
+          snapshot_store_->CancelStaged(request.snapshot_id_);
+          return {};
+        } catch (const std::invalid_argument &) {
           snapshot_store_->CancelStaged(request.snapshot_id_);
           return {};
         }

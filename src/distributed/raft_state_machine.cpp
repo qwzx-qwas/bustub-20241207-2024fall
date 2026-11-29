@@ -251,7 +251,10 @@ struct BusinessCheckpoint {
   StateMachineRecoveryPoint point_;
   std::vector<std::byte> catalog_, sessions_;
 };
-void SubmitCheckpoint(NodeStorage &storage, ObjectTransaction &tx, const std::atomic<bool> *cancelled = nullptr) {
+enum class CheckpointSubmitOutcome { NotCommitted, Durable, Indeterminate };
+void SubmitCheckpoint(NodeStorage &storage, ObjectTransaction &tx, const std::atomic<bool> *cancelled = nullptr,
+                      CheckpointSubmitOutcome *outcome = nullptr) {
+  if (outcome) *outcome = CheckpointSubmitOutcome::NotCommitted;
   for (;;) {
     if (cancelled && cancelled->load()) throw ObjectRetryCancelled();
     auto submission = storage.SubmitObjects(tx);
@@ -270,6 +273,13 @@ void SubmitCheckpoint(NodeStorage &storage, ObjectTransaction &tx, const std::at
           break;
         }
       }
+    }
+    // Record authority before any terminal error is rethrown.
+    const auto disposition = submission.ticket_->Disposition();
+    if (outcome) {
+      *outcome = disposition == ObjectTransactionDisposition::Durable ? CheckpointSubmitOutcome::Durable
+                 : disposition == ObjectTransactionDisposition::Indeterminate ? CheckpointSubmitOutcome::Indeterminate
+                                                                            : CheckpointSubmitOutcome::NotCommitted;
     }
     const auto &r = submission.ticket_->Result();
     if (r.outcome_ != JournalOutcome::Durable) {
@@ -478,73 +488,80 @@ auto BusTubRaftStateMachine::BuildCheckpoint(CapturedCheckpoint &captured, bool 
   auto &track = raft_snapshot ? raft_snapshot_progress_ : checkpoint_progress_;
   const auto index = record.point_.index_;
   track.Store(SnapshotPhase::Clone, index);
-  auto candidate = ObjectPageStorage::Clone(deployment.storage_, *capture, &snapshot_cancelled_);
-  capture.reset();  // Durable sharing now owns all captured persistent content.
-  ObjectTransaction tx;
-  std::set<uint64_t> domains;
-  auto flush = [&] {
-    if (!tx.objects_.empty()) SubmitCheckpoint(*deployment.storage_, tx, &snapshot_cancelled_);
-    tx = {};
-    domains.clear();
-  };
-  for (const auto &page : pages->dirty_) {
-    const auto object = 1 + static_cast<uint64_t>(page.page_) / deployment.pages_.pages_per_object_;
-    if (domains.count(object) || tx.objects_.size() == candidate->MaxBatchPages()) flush();
-    domains.insert(object);
-    ObjectMutation write{ObjectOperation::Write,
-                         {candidate->Space(), object},
-                         (page.page_ % deployment.pages_.pages_per_object_) * uint64_t{BUSTUB_PAGE_SIZE},
-                         ObjectSizeMode::Fixed,
-                         {}};
-    const auto *begin = reinterpret_cast<const std::byte *>(page.bytes_.data());
-    write.bytes_.assign(begin, begin + page.bytes_.size());
-    tx.objects_.push_back(std::move(write));
-  }
-  flush();
-  track.Store(SnapshotPhase::Seal, index);
-  candidate->Seal(pages->next_page_, &snapshot_cancelled_);
-  pages.reset();
-  ByteWriter body;
-  body.PutU64(record.point_.index_);
-  body.PutU64(record.point_.term_);
-  PutBlob(&body, record.catalog_);
-  PutBlob(&body, record.sessions_);
-  const auto bytes = EncodeChecksummedFrame(CHECKPOINT_MAGIC.data(), CHECKPOINT_MAGIC.size(), body.Data(),
-                                            CHECKPOINT_LIMIT, "business checkpoint");
-  const ObjectKey manifest{candidate->Space(), 0};
-  tx.objects_.push_back({ObjectOperation::Create, manifest, 0, ObjectSizeMode::Variable, {}});
-  SubmitCheckpoint(*deployment.storage_, tx, &snapshot_cancelled_);
-  for (size_t cursor = 0; cursor < bytes.size();) {
-    const auto take = std::min<uint64_t>(deployment.storage_->PageIO().max_write_bytes_, bytes.size() - cursor);
-    tx = {};
-    ObjectMutation write{ObjectOperation::Append, manifest, 0, ObjectSizeMode::Variable, {}};
-    write.bytes_.assign(bytes.begin() + cursor, bytes.begin() + cursor + take);
-    tx.objects_.push_back(std::move(write));
-    SubmitCheckpoint(*deployment.storage_, tx, &snapshot_cancelled_);
-    cursor += take;
-  }
-  uint64_t previous = 0;
-  track.Store(SnapshotPhase::CheckpointPublish, index);
-  // Read the current root outside lifecycle_mutex_ (serialized by checkpoint_build_mutex_)
-  // so cold-read pressure never stalls Apply/SQL, then recheck publication conditions under lock.
-  const auto existing_root = RetrySnapshotRead(*deployment.storage_, snapshot_cancelled_, [&] {
-    return CheckpointSpace(*deployment.storage_, deployment.pages_.registry_);
-  });
-  {
-    // Serialize the small recovery-root publication with state installation.
-    // Clone, page IO and checksum work above never hold this lifecycle lock.
-    std::lock_guard lifecycle(lifecycle_mutex_);
-    if (captured.state_ == state_ && record.point_.index_ > PollCheckpoint()) {
-      ByteWriter root;
-      root.PutU64(candidate->Space());
-      tx = {{}, {{deployment.pages_.registry_, 0, root.Take()}}};
-      SubmitCheckpoint(*deployment.storage_, tx, &snapshot_cancelled_);
-      previous = existing_root;
-      std::lock_guard lock(checkpoint_->mutex_);
-      checkpoint_->published_ = record.point_.index_;
+  auto candidate = ObjectPageStorage::Clone(deployment.storage_, *capture, &snapshot_cancelled_,
+                                            [this](uint64_t space) { workspace_retirer_->Enqueue(space); });
+  auto outcome = CheckpointSubmitOutcome::NotCommitted;
+  try {
+    capture.reset();  // Durable sharing now owns all captured persistent content.
+    ObjectTransaction tx;
+    std::set<uint64_t> domains;
+    auto flush = [&] {
+      if (!tx.objects_.empty()) SubmitCheckpoint(*deployment.storage_, tx, &snapshot_cancelled_);
+      tx = {};
+      domains.clear();
+    };
+    for (const auto &page : pages->dirty_) {
+      const auto object = 1 + static_cast<uint64_t>(page.page_) / deployment.pages_.pages_per_object_;
+      if (domains.count(object) || tx.objects_.size() == candidate->MaxBatchPages()) flush();
+      domains.insert(object);
+      ObjectMutation write{ObjectOperation::Write,
+                           {candidate->Space(), object},
+                           (page.page_ % deployment.pages_.pages_per_object_) * uint64_t{BUSTUB_PAGE_SIZE},
+                           ObjectSizeMode::Fixed,
+                           {}};
+      const auto *begin = reinterpret_cast<const std::byte *>(page.bytes_.data());
+      write.bytes_.assign(begin, begin + page.bytes_.size());
+      tx.objects_.push_back(std::move(write));
     }
+    flush();
+    track.Store(SnapshotPhase::Seal, index);
+    candidate->Seal(pages->next_page_, &snapshot_cancelled_);
+    pages.reset();
+    ByteWriter body;
+    body.PutU64(record.point_.index_);
+    body.PutU64(record.point_.term_);
+    PutBlob(&body, record.catalog_);
+    PutBlob(&body, record.sessions_);
+    const auto bytes = EncodeChecksummedFrame(CHECKPOINT_MAGIC.data(), CHECKPOINT_MAGIC.size(), body.Data(),
+                                              CHECKPOINT_LIMIT, "business checkpoint");
+    const ObjectKey manifest{candidate->Space(), 0};
+    tx.objects_.push_back({ObjectOperation::Create, manifest, 0, ObjectSizeMode::Variable, {}});
+    SubmitCheckpoint(*deployment.storage_, tx, &snapshot_cancelled_);
+    for (size_t cursor = 0; cursor < bytes.size();) {
+      const auto take = std::min<uint64_t>(deployment.storage_->PageIO().max_write_bytes_, bytes.size() - cursor);
+      tx = {};
+      ObjectMutation write{ObjectOperation::Append, manifest, 0, ObjectSizeMode::Variable, {}};
+      write.bytes_.assign(bytes.begin() + cursor, bytes.begin() + cursor + take);
+      tx.objects_.push_back(std::move(write));
+      SubmitCheckpoint(*deployment.storage_, tx, &snapshot_cancelled_);
+      cursor += take;
+    }
+    uint64_t previous = 0;
+    track.Store(SnapshotPhase::CheckpointPublish, index);
+    // Read the current root outside lifecycle_mutex_ (serialized by checkpoint_build_mutex_)
+    // so cold-read pressure never stalls Apply/SQL, then recheck publication conditions under lock.
+    const auto existing_root = RetrySnapshotRead(*deployment.storage_, snapshot_cancelled_, [&] {
+      return CheckpointSpace(*deployment.storage_, deployment.pages_.registry_);
+    });
+    {
+      // Serialize the small recovery-root publication with state installation.
+      // Clone, page IO and checksum work above never hold this lifecycle lock.
+      std::lock_guard lifecycle(lifecycle_mutex_);
+      if (captured.state_ == state_ && record.point_.index_ > PollCheckpoint()) {
+        ByteWriter root;
+        root.PutU64(candidate->Space());
+        tx = {{}, {{deployment.pages_.registry_, 0, root.Take()}}};
+        SubmitCheckpoint(*deployment.storage_, tx, &snapshot_cancelled_, &outcome);
+        previous = existing_root;
+        std::lock_guard lock(checkpoint_->mutex_);
+        checkpoint_->published_ = record.point_.index_;
+      }
+    }
+    if (previous != 0) workspace_retirer_->Enqueue(previous);
+  } catch (...) {
+    if (outcome == CheckpointSubmitOutcome::NotCommitted) workspace_retirer_->Enqueue(candidate->Space());
+    throw;
   }
-  if (previous != 0) workspace_retirer_->Enqueue(previous);
   return candidate;
 }
 

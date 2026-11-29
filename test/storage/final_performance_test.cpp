@@ -16,6 +16,7 @@
 
 #include "../../src/storage/disk/object_transaction_internal.h"
 #include "../../src/raft/object_log_store.h"
+#include "../../src/raft/object_snapshot_store.h"
 #include "../../tools/bustub-node/storage_config.h"
 #include "../storage_acceptance/p3_turnover.h"
 #include "common/byte_codec.h"
@@ -34,12 +35,14 @@
 #include "raft/snapshot_store.h"
 #include "raft/synchronous_test_node.h"
 #include "recovery/node_directory.h"
+#include "recovery/page_snapshot.h"
 #include "storage/disk/node_storage.h"
 
 // Test-local syscall fault: perform the real barrier, then report an uncertain
 // result at one selected boundary. No production fault hooks or skipped IO.
 namespace {
 std::atomic<unsigned> a5_sync_countdown{0};
+std::shared_ptr<std::function<bool()>> s2_sync_observer;
 std::atomic<unsigned> a5_sync_faults{0};
 struct A5SyncGateState {
   std::mutex mutex_;
@@ -73,6 +76,11 @@ extern "C" auto fdatasync(int fd) -> int {
     gate->changed_.notify_all();
     gate->changed_.wait(lock, [&] { return gate->released_; });
   }
+  if (auto observer = std::atomic_load(&s2_sync_observer); observer && (*observer)()) {
+    a5_sync_faults.fetch_add(1);
+    errno = EIO;
+    return -1;
+  }
   auto left = a5_sync_countdown.load();
   while (left != 0 && !a5_sync_countdown.compare_exchange_weak(left, left - 1)) {}
   if (left == 1) {
@@ -84,6 +92,19 @@ extern "C" auto fdatasync(int fd) -> int {
 }
 
 namespace bustub {
+class SnapshotStoreTestPeer {
+ public:
+  static auto Receiving(SnapshotStore &store) -> bool { return store.object_->download_.has_value(); }
+  static auto Invalidated(SnapshotStore &store) -> bool {
+    return store.object_->download_ && store.object_->download_->invalidated_;
+  }
+  static auto HalfComplete(SnapshotStore &store) -> bool {
+    const auto &d = store.object_->download_;
+    return d && d->received_ == d->body_.info_.payload_size_ && !d->complete_;
+  }
+  static auto Body(SnapshotStore &store) -> uint64_t { return store.object_->download_->body_.object_; }
+  static auto Scratch(SnapshotStore &store) -> uint64_t { return store.object_->download_->delta_->scratch_; }
+};
 class RaftObjectStorageTestPeer {
  public:
   using TryCommitResult = RaftObjectStorage::TryCommitResult;
@@ -148,6 +169,7 @@ class ObjectLogStoreTestPeer {
 };
 class RaftNodeTestPeer {
  public:
+  static auto IncomingDelta(RaftNode &node) -> bool { return node.incoming_delta_.has_value(); }
   static auto Snapshots(RaftNode &node) -> SnapshotStore & { return *node.snapshot_store_; }
   static void ThrowingPoll(RaftNode &node) {
     int calls = 0;
@@ -165,6 +187,18 @@ class RaftNodeTestPeer {
 };
 class DistributedNodeTestPeer {
  public:
+  static void Receive(DistributedNode &node, const RaftMessage &message) {
+    std::lock_guard lock(node.mutex_);
+    node.raft_node_->Receive(2, message);
+  }
+  static auto Idle(DistributedNode &node) -> bool {
+    std::lock_guard lock(node.mutex_);
+    return !node.raft_node_->Busy();
+  }
+  static auto IncomingDelta(DistributedNode &node) -> bool {
+    std::lock_guard lock(node.mutex_);
+    return RaftNodeTestPeer::IncomingDelta(*node.raft_node_);
+  }
   static auto Storage(DistributedNode &node) -> std::shared_ptr<NodeStorage> { return node.local_storage_; }
   static auto Objects(DistributedNode &node) -> std::shared_ptr<RaftObjectStorage> { return node.object_storage_; }
   static auto StateMachine(DistributedNode &node) -> BusTubRaftStateMachine & { return *node.state_machine_; }
@@ -1295,6 +1329,12 @@ class RetirementPressure {
         Durable(storage_->Commit(storage_->Read(), {{{42, 0, 999}, std::vector<std::byte>{static_cast<std::byte>(i + 1)}}}));
       } catch (const MetadataCommitBusy &) { break; }
     }
+  }
+  auto ReleaseOneOldVersion() -> bool {
+    if (pins_.size() < 2) return false;
+    // Keep the current root pinned so the next transaction cannot recycle it.
+    pins_.erase(pins_.end() - 2);
+    return true;
   }
   void Release() {
     pins_.clear();
@@ -3529,5 +3569,438 @@ TEST(FinalPerformanceTest, RetirementSpaceUnavailableDoesNotPoisonMaintainOrColl
   EXPECT_FALSE(storage->State().object_error_);
   log.reset();
   storage->Close();
+}
+namespace {
+class S2SyncObserver {
+ public:
+  explicit S2SyncObserver(std::function<bool()> observe) {
+    std::atomic_store(&s2_sync_observer, std::make_shared<std::function<bool()>>(std::move(observe)));
+  }
+  ~S2SyncObserver() { std::atomic_store(&s2_sync_observer, std::shared_ptr<std::function<bool()>>{}); }
+};
+auto S2Request(const SnapshotChunk &chunk, uint64_t request) -> InstallSnapshotRequest {
+  return {3, 2, request, chunk.snapshot_id_, chunk.last_included_index_, chunk.last_included_term_,
+          chunk.offset_, chunk.total_size_, chunk.payload_checksum_, chunk.done_, chunk.data_,
+          chunk.delta_session_, chunk.reuse_};
+}
+}
+
+TEST(FinalPerformanceTest, S2CloneAbandonedOnlyAfterDurableCreate) {
+  for (const unsigned fault : {0U, 1U, 2U}) {
+    SCOPED_TRACE(fault);
+    RetirementFixture f;
+    auto storage = OpenStorage(f);
+    const ObjectPageOptions options{256, {f.config.deployment_.space_, 5}};
+    auto pages = ObjectPageStorage::Create(storage, options);
+    pages->EnsurePages(1);
+    auto capture = std::make_optional(pages->Capture(1, std::nullopt));
+    std::atomic<bool> cancelled{false};
+    unsigned barriers = 0;
+    // Identity and descriptor barriers complete before EnsurePages checks cancellation.
+    S2SyncObserver observer([&] {
+      if (fault == 0 && ++barriers == 2) cancelled.store(true);
+      return false;
+    });
+    auto retirer = std::make_shared<WorkspaceRetirer>(storage, options);
+    uint64_t abandoned = 0;
+    a5_sync_countdown.store(fault);
+    EXPECT_THROW(ObjectPageStorage::Clone(storage, *capture, &cancelled, [&](uint64_t space) {
+      abandoned = space;
+      retirer->Enqueue(space);
+    }), std::exception);
+    a5_sync_countdown.store(0);
+    if (fault == 0) {
+      ASSERT_NE(abandoned, 0U);
+      EXPECT_EQ(retirer->PendingCount(), 1U);
+      EXPECT_TRUE(storage->Objects().Control(options.registry_, abandoned));
+      capture.reset();
+      ASSERT_TRUE(AwaitRetirement([&] { retirer->Collect(8); return retirer->PendingCount() == 0; }));
+      S1ExpectWorkspaceRemoved(*storage, abandoned, options, 1);
+    } else {
+      // Identity or descriptor Create is uncertain: no reclaim authorization.
+      EXPECT_EQ(abandoned, 0U);
+      EXPECT_EQ(retirer->PendingCount(), 0U);
+    }
+    storage->Close();
+  }
+}
+
+TEST(FinalPerformanceTest, S2CheckpointAbandonmentAndUncertainOrDurableAuthority) {
+  for (const unsigned mode : {0U, 1U, 2U}) {
+    SCOPED_TRACE(mode);  // Cancel before root; uncertain root; export failure after durable root.
+    RetirementFixture f;
+    auto storage = OpenStorage(f);
+    const auto space = f.config.deployment_.space_;
+    auto objects = RaftObjectStorage::Create(storage, space, f.config.deployment_.raft_);
+    auto files = std::make_shared<PosixDurableStorage>();
+    auto directory = NodeDirectory::Open(f.root / "business", files);
+    const ObjectPageOptions options{256, {space, 5}};
+    auto machine = BusTubRaftStateMachine::OpenObjectPages(
+        directory.get(), files, 64, {storage, options, f.config.deployment_.pages_->cache_});
+    ApplySql(*machine, 1, "CREATE TABLE t(id int PRIMARY KEY);");
+    const auto before = storage->Objects().Controls(options.registry_, 1, 100);
+    auto writer = machine->CaptureSharedSnapshot(*storage, 1, 3);
+    const auto destination = RaftObjectStorageTestPeer::Candidate(*objects);
+    std::atomic<bool> fired{false};
+    {
+      S2SyncObserver observer([&] {
+        const auto phase = machine->RaftSnapshotProgress().phase_;
+        if ((mode == 0 && phase == SnapshotPhase::Seal) ||
+            (mode == 1 && phase == SnapshotPhase::CheckpointPublish)) {
+          if (!fired.exchange(true)) {
+            if (mode == 0) machine->SetSnapshotDraining(true);
+            return mode == 1;
+          }
+        }
+        return false;
+      });
+      EXPECT_THROW(writer(*storage, {space, destination}, mode == 2 ? 1 : 1024 * 1024), std::exception);
+    }
+    writer = {};
+    auto retirer = machine->RetiredWorkspaces();
+    if (mode != 2) EXPECT_TRUE(fired);
+    uint64_t candidate = 0;
+    if (mode != 1) {
+      const auto after = storage->Objects().Controls(options.registry_, 1, 100);
+      for (const auto &entry : after) {
+        if (std::none_of(before.begin(), before.end(), [&](const auto &old) { return old.item_ == entry.item_; }))
+          candidate = entry.item_;
+      }
+      ASSERT_NE(candidate, 0U);
+    }
+    if (mode == 0) {
+      EXPECT_EQ(retirer->PendingCount(), 1U);
+      machine->SetSnapshotDraining(false);
+      ASSERT_TRUE(AwaitRetirement([&] { retirer->Collect(8); return retirer->PendingCount() == 0; }));
+      S1ExpectWorkspaceRemoved(*storage, candidate, options, 1);
+      EXPECT_FALSE(storage->Objects().Control(options.registry_, 0));
+    } else {
+      EXPECT_EQ(retirer->PendingCount(), 0U);
+      if (mode == 2) {
+        const auto root = storage->Objects().Control(options.registry_, 0);
+        ASSERT_TRUE(root);
+        EXPECT_EQ(ByteReader(*root).ReadU64(), candidate);
+        EXPECT_EQ(machine->PollCheckpoint(), 1U);
+      }
+    }
+    machine.reset();
+    objects.reset();
+    storage->Close();
+    if (mode == 1) {
+      storage->Open();
+      const auto root = storage->Objects().Control(options.registry_, 0);
+      ASSERT_TRUE(root);  // The test-local fdatasync performed the real barrier.
+      candidate = ByteReader(*root).ReadU64();
+      EXPECT_TRUE(std::none_of(before.begin(), before.end(), [&](const auto &old) { return old.item_ == candidate; }));
+      EXPECT_TRUE(storage->Objects().Control(options.registry_, candidate));
+      EXPECT_GT(storage->Objects().Describe({candidate, 0}).size_, 0U);
+      storage->Close();
+    }
+  }
+}
+
+TEST(FinalPerformanceTest, S2ReceiveProtocolNacksButStorageErrorsKeepSessionAndFailStop) {
+  for (unsigned mode : {0U, 1U, 2U, 3U, 4U}) {
+    SCOPED_TRACE(mode);  // checksum, conflicting duplicate, rejected IO size, indeterminate Journal.
+    RetirementFixture f;
+    const auto unit = f.config.deployment_.storage_.objects_->allocator_.allocation_bytes_;
+    f.config.deployment_.storage_.objects_->max_write_bytes_ = unit;
+    auto storage = OpenStorage(f);
+    const auto space = f.config.deployment_.space_;
+    auto objects = RaftObjectStorage::Create(storage, space, f.config.deployment_.raft_);
+    RaftObjectStorageTestPeer::Chunk(*objects, unit);
+    auto stable = StableStore::OpenObjects(objects);
+    stable->Update(3, std::nullopt, 0);
+    auto transport = std::make_shared<InMemoryRaftTransport>();
+    auto machine = std::make_shared<KvStateMachine>();
+    SynchronousTestNode node(RaftNodeConfig{1, {1, 2, 3}, 600000, 900000, 50, "S2-errors"}, transport,
+                             std::move(stable), LogStore::OpenObjects(objects, 0, 0, 0), machine,
+                             SnapshotStore::OpenObjects(objects));
+    auto &snapshots = RaftNodeTestPeer::Snapshots(node);
+    const auto body = RaftObjectStorageTestPeer::NextObject(*objects);
+    std::vector<std::byte> bytes(2 * unit + 1, std::byte{7});
+    SnapshotChunk chunk{"incoming", 1, 3, 0, bytes.size(), Crc32c(bytes), false, {bytes.begin(), bytes.begin() + unit}};
+    node.Receive(2, S2Request(chunk, 1));
+    ASSERT_TRUE(SnapshotStoreTestPeer::Receiving(snapshots));
+    transport->Clear();
+    chunk.offset_ = unit;
+    chunk.data_.assign(bytes.begin() + unit, bytes.end());
+    chunk.done_ = true;
+    if (mode == 0) chunk.data_.back() = std::byte{8};
+    if (mode == 1) {
+      chunk.offset_ = 0;
+      chunk.data_ = {std::byte{8}};
+      chunk.done_ = false;
+    }
+    if (mode == 2) RaftObjectStorageTestPeer::Chunk(*objects, 2 * unit);
+    if (mode == 4) objects->EnterDraining();  // Cancellation without Raft drain is a fault.
+    if (mode == 3) a5_sync_countdown.store(2);  // Append data barrier, then Journal barrier.
+    if (mode < 2) {
+      EXPECT_NO_THROW(node.Receive(2, S2Request(chunk, 2)));
+      EXPECT_FALSE(SnapshotStoreTestPeer::Receiving(snapshots));
+      EXPECT_NE(node.Role(), RaftRole::STOPPED);
+      const auto replies = transport->TakeAll();
+      ASSERT_EQ(replies.size(), 1U);
+      ASSERT_TRUE(std::holds_alternative<InstallSnapshotResponse>(replies.front().message_));
+      EXPECT_FALSE(std::get<InstallSnapshotResponse>(replies.front().message_).success_);
+      EXPECT_EQ(CollectRemoved(*objects, 1), 1U);
+      ExpectRemoved(*storage, space, body);
+      // A fresh valid image can still install on the same protocol instance.
+      KvStateMachine retry_source;
+      retry_source.Apply({1, 1, 3, EntryType::NOOP, {}});
+      const auto valid = retry_source.CreateSnapshot();
+      SnapshotChunk retry{"retry", 1, 3, 0, valid.size(), Crc32c(valid), true, valid};
+      EXPECT_NO_THROW(node.Receive(2, S2Request(retry, 3)));
+      EXPECT_EQ(node.PublishedAppliedIndex(), 1U);
+    } else {
+      if (mode == 2) EXPECT_THROW(node.Receive(2, S2Request(chunk, 2)), MetadataError);
+      else if (mode == 3) EXPECT_THROW(node.Receive(2, S2Request(chunk, 2)), std::system_error);
+      else EXPECT_THROW(node.Receive(2, S2Request(chunk, 2)), ObjectRetryCancelled);
+      a5_sync_countdown.store(0);
+      EXPECT_EQ(node.Role(), RaftRole::STOPPED);
+      // This checks CancelStaged itself was never called, even if lower layers fence retirement.
+      EXPECT_TRUE(SnapshotStoreTestPeer::Receiving(snapshots));
+      EXPECT_EQ(RaftObjectStorageTestPeer::DeferredCount(*objects), 0U);
+      EXPECT_TRUE(transport->TakeAll().empty());
+    }
+    storage->Close();
+  }
+}
+
+TEST(FinalPerformanceTest, S2FinishDeltaStopStartUnderRealPressureRestartsAndReclaimsBothObjects) {
+  for (const bool share : {false, true}) {
+    SCOPED_TRACE(share ? "Share" : "Resize");
+    RetirementFixture f;
+    f.config.deployment_.storage_.metadata_.max_live_pages_ = 32;
+    f.config.deployment_.storage_.transactions_->max_requests_ = 1;
+    f.config.deployment_.storage_.transactions_->gc_interval_ = std::chrono::milliseconds(2);
+    {
+      auto storage = OpenStorage(f);
+      RaftObjectStorage::Create(storage, f.config.deployment_.space_, f.config.deployment_.raft_);
+      storage->Close();
+    }
+    auto node = DistributedNode::Open(RetirementNodeConfig(f));
+    auto storage = DistributedNodeTestPeer::Storage(*node);
+    auto objects = DistributedNodeTestPeer::Objects(*node);
+    auto &receiver = DistributedNodeTestPeer::Snapshots(*node);
+    const auto space = f.config.deployment_.space_;
+    const auto created = storage->CreateObjectSpace(storage->Objects());
+    Durable(created.result_);
+    auto sender_objects = RaftObjectStorage::Create(storage, *created.space_, f.config.deployment_.raft_);
+    auto sender = SnapshotStore::OpenObjects(sender_objects);
+    auto files = std::make_shared<PosixDurableStorage>();
+    auto directory = NodeDirectory::Open(f.root / "source", files);
+    const ObjectPageDeployment deployment{storage, {256, {*created.space_, 5}}, f.config.deployment_.pages_->cache_};
+    auto source = BusTubRaftStateMachine::OpenObjectPages(directory.get(), files, 64, deployment);
+    ApplySql(*source, 1, "CREATE TABLE t(id int PRIMARY KEY, v varchar(512));");
+    std::string sql = "INSERT INTO t VALUES ";
+    for (int i = 1; i <= 64; ++i) {
+      if (i != 1) sql += ",";
+      sql += "(" + std::to_string(i) + ",'" + std::string(480, 'q') + "')";
+    }
+    ApplySql(*source, 2, sql + ";");
+    ASSERT_TRUE(source->RequestCheckpoint(2, 3));
+    source->DrainCheckpoint();
+    source.reset();
+    source = BusTubRaftStateMachine::OpenObjectPages(directory.get(), files, 64, deployment);
+    const auto base = sender->Capture(2, 3, *source);
+    ApplySql(*source, 3, "UPDATE t SET v = 'changed' WHERE id = 1;");
+    const auto target = sender->Capture(3, 3, *source);
+    const auto offer = sender->OfferDelta(target);
+    ASSERT_TRUE(offer);
+    const auto plan = offer->plan_();
+    ASSERT_TRUE(plan);
+    node->Start();
+    storage->SetStoreMaintenance({});
+    uint64_t request = 1;
+    auto send = [&](const RaftMessage &message) {
+      DistributedNodeTestPeer::Receive(*node, message);
+      EXPECT_TRUE(AwaitRetirement([&] { return DistributedNodeTestPeer::Idle(*node); }));
+      EXPECT_FALSE(DistributedNodeTestPeer::FatalError(*node));
+    };
+    const auto base_input = sender->Input(base);
+    for (uint64_t offset = 0; offset < base.payload_size_;) {
+      const auto size = std::min<uint64_t>(64 * 1024, base.payload_size_ - offset);
+      send(S2Request({base.snapshot_id_, 2, 3, offset, base.payload_size_, base.payload_checksum_,
+                      offset + size == base.payload_size_, base_input.Read(offset, size)}, request++));
+      offset += size;
+    }
+    ASSERT_EQ(node->HandleRequest(ClientStatusRequestV1{1}).published_applied_index_, 2U);
+    const auto session = ++request;
+    send(SnapshotOfferRequest{3, 2, session, target, base});
+    ASSERT_TRUE(DistributedNodeTestPeer::IncomingDelta(*node));
+    SnapshotChunk final;
+    for (uint64_t offset = 0; offset < target.payload_size_;) {
+      auto chunk = plan->chunk_(offset, BUSTUB_PAGE_SIZE);
+      chunk.delta_session_ = session;
+      if (chunk.done_) { final = chunk; break; }
+      send(S2Request(chunk, ++request));
+      offset += chunk.reuse_ ? chunk.reuse_->length_ : chunk.data_.size();
+    }
+    ASSERT_TRUE(final.reuse_);  // Final request enters FinishDelta without a scratch Append first.
+    const auto body = SnapshotStoreTestPeer::Body(receiver);
+    const auto scratch = SnapshotStoreTestPeer::Scratch(receiver);
+    RetirementPressure pressure(storage);
+    pressure.Saturate();
+    DistributedNodeTestPeer::Receive(*node, S2Request(final, ++request));
+    auto resized_body = [&] {
+      try {
+        return storage->Objects().Describe({space, body}).size_ == target.payload_size_;
+      } catch (const MetadataCommitBusy &) {
+        return false;
+      }
+    };
+    const bool waiting = AwaitRetirement([&] {
+      return RaftObjectStorageTestPeer::InFlightTryCommits(*objects) > 0 || resized_body();
+    });
+    EXPECT_TRUE(waiting);  // Accepted Resize (planning/admission), or durable Resize followed by Share pressure.
+    if (share) {
+      // Release only enough pinned versions for Resize; keep the pre-Resize root
+      // pinned. The following Share needs fresh metadata and remains under pressure.
+      bool resized = resized_body();
+      while (!resized && pressure.ReleaseOneOldVersion()) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(30);
+        do {
+          resized = resized_body();
+          if (resized) break;
+          std::this_thread::yield();
+        } while (std::chrono::steady_clock::now() < deadline);
+        if (resized) break;
+      }
+      EXPECT_TRUE(resized);
+      EXPECT_TRUE(AwaitRetirement([&] { return RaftObjectStorageTestPeer::InFlightTryCommits(*objects) == 0; }));
+      EXPECT_FALSE(DistributedNodeTestPeer::Idle(*node));
+      EXPECT_FALSE(DistributedNodeTestPeer::FatalError(*node));
+    }
+    auto stop = std::async(std::launch::async, [&] { node->Stop(); });
+    const auto stopped = stop.wait_for(std::chrono::seconds(2));
+    EXPECT_EQ(stopped, std::future_status::ready);
+    if (stopped != std::future_status::ready) pressure.Release();
+    stop.get();
+    EXPECT_FALSE(DistributedNodeTestPeer::FatalError(*node));
+    EXPECT_FALSE(SnapshotStoreTestPeer::HalfComplete(receiver));
+    EXPECT_FALSE(SnapshotStoreTestPeer::Receiving(receiver));
+    EXPECT_FALSE(DistributedNodeTestPeer::IncomingDelta(*node));
+    EXPECT_EQ(RaftObjectStorageTestPeer::DeferredCount(*objects), 2U);
+    pressure.Release();
+    node->Start();  // Same DistributedNode, RaftNode, SnapshotStore and object context.
+    ASSERT_TRUE(AwaitRetirement([&] {
+      return !storage->Objects().Control({space, 4}, body) && !storage->Objects().Control({space, 4}, scratch);
+    }));
+    ExpectRemoved(*storage, space, body);
+    ExpectRemoved(*storage, space, scratch);
+    send(SnapshotOfferRequest{3, 2, ++request, target, base});
+    const auto retry_session = request;
+    ASSERT_TRUE(DistributedNodeTestPeer::IncomingDelta(*node));
+    for (uint64_t offset = 0; offset < target.payload_size_;) {
+      auto chunk = plan->chunk_(offset, BUSTUB_PAGE_SIZE);
+      chunk.delta_session_ = retry_session;
+      send(S2Request(chunk, ++request));
+      offset += chunk.reuse_ ? chunk.reuse_->length_ : chunk.data_.size();
+    }
+    EXPECT_EQ(node->HandleRequest(ClientStatusRequestV1{1}).published_applied_index_, 3U);
+    EXPECT_EQ(receiver.Latest()->snapshot_id_, target.snapshot_id_);
+    EXPECT_EQ(receiver.Input(*receiver.Latest()).Read(0, target.payload_size_),
+              sender->Input(target).Read(0, target.payload_size_));
+    EXPECT_EQ(ClientQueryResultCodec::Decode(DistributedNodeTestPeer::StateMachine(*node)
+                  .ExecuteReadSql("SELECT v FROM t WHERE id = 1;", 3).payload_).rows_,
+              (std::vector<std::vector<std::string>>{{"changed"}}));
+    node->Stop();
+    source.reset();
+  }
+}
+namespace {
+auto S2NativeBytes(uint64_t index) -> std::vector<std::byte> {
+  ByteWriter out;
+  out.PutBytes(PAGE_SNAPSHOT_MAGIC.data(), PAGE_SNAPSHOT_MAGIC.size());
+  out.PutU32(1);
+  out.PutU32(BUSTUB_PAGE_SIZE);
+  out.PutU64(index);
+  out.PutU64(1);
+  out.PutU64(1);
+  out.PutU64(0);
+  out.PutU64(0);
+  out.PutU32(0);
+  auto bytes = out.Take();
+  bytes.resize(2 * BUSTUB_PAGE_SIZE, std::byte{0});
+  return bytes;
+}
+}
+
+TEST(FinalPerformanceTest, S2FullAndScratchAppendWaitsCancelOnDrain) {
+  for (const bool delta : {false, true}) {
+    SCOPED_TRACE(delta);
+    RetirementFixture f;
+    f.config.deployment_.storage_.metadata_.max_live_pages_ = 32;
+    auto storage = OpenStorage(f);
+    const auto space = f.config.deployment_.space_;
+    auto objects = RaftObjectStorage::Create(storage, space, f.config.deployment_.raft_);
+    auto store = SnapshotStore::OpenObjects(objects);
+    const auto bytes = S2NativeBytes(1);
+    store->StageChunk({"base", 1, 3, 0, bytes.size(), Crc32c(bytes), true, bytes});
+    const auto base = store->PublishStaged("base", true);
+    const auto target_bytes = S2NativeBytes(2);
+    RaftSnapshot target{1, 2, "target", 2, 3, target_bytes.size(), Crc32c(target_bytes)};
+    if (delta) ASSERT_TRUE(store->BeginDelta(target, base, 1));
+    else store->StageChunk({"target", 2, 3, 0, target_bytes.size(), Crc32c(target_bytes), false, {target_bytes[0]}});
+    const auto body = SnapshotStoreTestPeer::Body(*store);
+    const auto scratch = delta ? SnapshotStoreTestPeer::Scratch(*store) : 0;
+    RetirementPressure pressure(storage);
+    pressure.Saturate();
+    SnapshotChunk chunk{"target", 2, 3, delta ? 0U : 1U, target_bytes.size(), Crc32c(target_bytes), false,
+                        {target_bytes.begin() + (delta ? 0 : 1), target_bytes.begin() + BUSTUB_PAGE_SIZE}};
+    if (delta) chunk.delta_session_ = 1;
+    auto receive = std::async(std::launch::async, [&] { return store->StageChunk(chunk); });
+    EXPECT_TRUE(AwaitRetirement([&] { return RaftObjectStorageTestPeer::InFlightMetadataWaits(*objects) != 0; }));
+    objects->EnterDraining();
+    const auto stopped = receive.wait_for(std::chrono::seconds(2));
+    EXPECT_EQ(stopped, std::future_status::ready);
+    if (stopped != std::future_status::ready) pressure.Release();
+    EXPECT_THROW(receive.get(), ObjectRetryCancelled);
+    store->CancelStaged("target");
+    EXPECT_FALSE(SnapshotStoreTestPeer::Receiving(*store));
+    EXPECT_EQ(RaftObjectStorageTestPeer::DeferredCount(*objects), delta ? 2U : 1U);
+    // The projected flag remains set until the last nested drain owner leaves.
+    objects->EnterDraining();
+    objects->LeaveDraining();
+    EXPECT_TRUE(objects->DrainingFlag()->load());
+    pressure.Release();
+    objects->LeaveDraining();
+    EXPECT_FALSE(objects->DrainingFlag()->load());
+    EXPECT_EQ(CollectRemoved(*objects, delta ? 2 : 1), delta ? 2U : 1U);
+    ExpectRemoved(*storage, space, body);
+    if (delta) ExpectRemoved(*storage, space, scratch);
+    EXPECT_EQ(store->Input(base).Read(0, bytes.size()), bytes);
+    storage->Close();
+  }
+}
+
+TEST(FinalPerformanceTest, S2DeltaValidationFailureInvalidatesBeforeDuplicateRetry) {
+  for (const bool bad_format : {false, true}) {
+    RetirementFixture f;
+    auto storage = OpenStorage(f);
+    const auto space = f.config.deployment_.space_;
+    auto objects = RaftObjectStorage::Create(storage, space, f.config.deployment_.raft_);
+    auto store = SnapshotStore::OpenObjects(objects);
+    const auto bytes = S2NativeBytes(1);
+    store->StageChunk({"base", 1, 3, 0, bytes.size(), Crc32c(bytes), true, bytes});
+    const auto base = store->PublishStaged("base", true);
+    auto target_bytes = S2NativeBytes(2);
+    if (bad_format) target_bytes[11] = std::byte{2};  // Unsupported native format, but valid outer checksum.
+    const uint32_t checksum = Crc32c(target_bytes) ^ (bad_format ? 0 : 1);
+    const RaftSnapshot target{1, 2, "target", 2, 3, target_bytes.size(), checksum};
+    ASSERT_TRUE(store->BeginDelta(target, base, 1));
+    const auto body = SnapshotStoreTestPeer::Body(*store), scratch = SnapshotStoreTestPeer::Scratch(*store);
+    SnapshotChunk chunk{"target", 2, 3, 0, target_bytes.size(), checksum, true, target_bytes, 1};
+    EXPECT_THROW(store->StageChunk(chunk), SnapshotProtocolError);
+    EXPECT_TRUE(SnapshotStoreTestPeer::Invalidated(*store));
+    EXPECT_FALSE(SnapshotStoreTestPeer::HalfComplete(*store));
+    EXPECT_THROW(store->StageChunk(chunk), SnapshotProtocolError);
+    store->CancelStaged("target");
+    EXPECT_EQ(CollectRemoved(*objects, 2), 2U);
+    ExpectRemoved(*storage, space, body);
+    ExpectRemoved(*storage, space, scratch);
+    storage->Close();
+  }
 }
 }  // namespace bustub

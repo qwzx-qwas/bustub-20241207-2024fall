@@ -26,6 +26,7 @@ class ObjectSnapshotStore {
   auto PublishStaged(std::string_view id, bool retain) -> RaftSnapshot;
 
  private:
+  friend class SnapshotStoreTestPeer;
   struct Body {
     RaftSnapshot info_;
     uint64_t object_;
@@ -45,6 +46,7 @@ class ObjectSnapshotStore {
     bool complete_;
     std::optional<DeltaReceive> delta_{std::nullopt};
     uint32_t checksum_{0};
+    bool invalidated_{false};
   };
   void CheckCapture(uint64_t index, uint64_t term);
   auto StageDelta(const SnapshotChunk &chunk) -> SnapshotStageResult;

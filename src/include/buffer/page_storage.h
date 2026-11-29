@@ -103,7 +103,8 @@ class ObjectPageStorage : public PageStorage {
                               const std::vector<uint64_t> &retained);
   auto Capture(uint64_t next_page, std::optional<std::vector<page_id_t>> pages) -> ObjectPageCapture;
   static auto Clone(std::shared_ptr<NodeStorage> storage, const ObjectPageCapture &capture,
-                    const std::atomic<bool> *cancelled = nullptr)
+                    const std::atomic<bool> *cancelled = nullptr,
+                    std::function<void(uint64_t)> on_abandoned = {})
       -> std::shared_ptr<ObjectPageStorage>;
   /** Persist an immutable page-space boundary before publishing its manifest. */
   void Seal(uint64_t next_page, const std::atomic<bool> *cancelled = nullptr);
