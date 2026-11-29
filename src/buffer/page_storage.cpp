@@ -7,6 +7,7 @@
 #include "common/byte_codec.h"
 #include "storage/disk/disk_manager.h"
 #include "storage/disk/node_storage.h"
+#include "storage/disk/resource_budget.h"
 
 namespace bustub {
 namespace {
@@ -180,6 +181,99 @@ auto ObjectPageStorage::Open(std::shared_ptr<NodeStorage> storage, uint64_t spac
   }
   return std::shared_ptr<ObjectPageStorage>(new ObjectPageStorage(std::move(impl)));
 }
+auto ObjectPageStorage::RetireStep(NodeStorage &storage, uint64_t space, const ObjectPageOptions &options,
+                                   const std::atomic<bool> *cancelled) -> RetireResult {
+  if (cancelled && cancelled->load()) return RetireResult::Yielded;
+  ObjectTransaction tx;
+  bool completed = false;
+  try {
+    // Drop the planning view before admission: it must not pin metadata needed
+    // by this transaction. Only abandoned identities may enter this protocol.
+    {
+      const auto view = storage.Objects();
+      if (const auto root = view.Control(options.registry_, 0)) {
+        ByteReader r(*root);
+        const auto active = r.ReadU64();
+        if (active == 0 || !r.Empty()) throw std::runtime_error("invalid business checkpoint root");
+        if (active == space) return RetireResult::ProtectedRoot;
+      }
+      const auto descriptor = view.Control({space, 0}, 0);
+      if (!descriptor && !view.Control(options.registry_, space)) return RetireResult::Completed;
+      uint64_t objects = 0;
+      if (descriptor) {
+        ByteReader r(*descriptor);
+        const auto format = r.ReadU32();
+        if ((format != 1 && format != 2) || r.ReadU32() != BUSTUB_PAGE_SIZE ||
+            r.ReadU32() != options.pages_per_object_) throw std::runtime_error("page workspace geometry mismatch");
+        objects = r.ReadU64();
+        if (r.ReadU64() != options.registry_.space_ || r.ReadU64() != options.registry_.number_)
+          throw std::runtime_error("page workspace registry mismatch");
+        if (format == 2) r.ReadU64();  // Retirement need not reopen a partially trimmed sealed workspace.
+        if (!r.Empty()) throw std::runtime_error("trailing workspace descriptor bytes");
+      }
+      auto trim = [&](ObjectKey key) {
+        std::optional<ObjectInfo> info;
+        try {
+          info = view.Describe(key);
+        } catch (const ObjectMappingError &e) {
+          if (e.Code() != ObjectMappingErrorCode::NotFound) throw;
+        }
+        if (!info) return false;
+        if (info->size_ != 0) {
+          tx.objects_.push_back({ObjectOperation::Resize, key,
+                                  view.PlanTailTrim(key, storage.PageIO().max_write_bytes_), info->mode_, {}});
+        } else {
+          tx.objects_.push_back({ObjectOperation::Remove, key, 0, info->mode_, {}});
+        }
+        return true;
+      };
+      if (trim({space, 0})) {
+        // Manifest first; at most one bounded tail extent per invocation.
+      } else if (objects != 0) {
+        if (!trim({space, objects}) || tx.objects_.back().operation_ == ObjectOperation::Remove)
+          tx.controls_.push_back({{space, 0}, 0, Descriptor(options, objects - 1)});
+      } else {
+        const auto pending = view.Controls({space, 0}, 1, 1);
+        if (!pending.empty()) {
+          // Page objects are already gone. Never unmap a pending page here.
+          tx.controls_.push_back({{space, 0}, pending.front().item_, std::nullopt});
+        } else {
+          tx.controls_ = {{{space, 0}, 0, std::nullopt}, {options.registry_, space, std::nullopt}};
+          completed = true;
+        }
+      }
+    }
+    if (cancelled && cancelled->load()) return RetireResult::Yielded;
+    ProgressWork progress(true);
+    auto submission = storage.SubmitObjects(tx);
+    if (submission.admission_ != IOAdmission::Accepted) return RetireResult::Yielded;
+    auto &ticket = *submission.ticket_;
+    while (!ticket.WaitFor(std::chrono::milliseconds(1))) {
+      if (cancelled && cancelled->load()) {
+        ticket.Cancel();
+        ticket.Wait();
+        break;
+      }
+    }
+    switch (ticket.Disposition()) {
+      case ObjectTransactionDisposition::Durable:
+        return completed ? RetireResult::Completed : RetireResult::Progressed;
+      case ObjectTransactionDisposition::Yielded:
+        return RetireResult::Yielded;
+      case ObjectTransactionDisposition::SpaceUnavailable:
+        return RetireResult::SpaceUnavailable;
+      case ObjectTransactionDisposition::Failed:
+      case ObjectTransactionDisposition::Indeterminate:
+        if (const auto error = ticket.Result().error_) std::rethrow_exception(error);
+        throw std::runtime_error("workspace retirement did not durably publish");
+    }
+  } catch (const MetadataCommitBusy &) {
+    return RetireResult::Yielded;
+  } catch (const ObjectIOBusy &) {
+    return RetireResult::Yielded;
+  }
+  throw std::logic_error("unknown workspace retirement disposition");
+}
 void ObjectPageStorage::RetireAbandoned(std::shared_ptr<NodeStorage> storage, ObjectPageOptions options) {
   RetireAbandoned(std::move(storage), options, {});
 }
@@ -194,8 +288,11 @@ void ObjectPageStorage::RetireAbandoned(std::shared_ptr<NodeStorage> storage, Ob
     const auto id = entries.front().item_;
     cursor = id + 1;
     if (std::find(retained.begin(), retained.end(), id) != retained.end()) continue;
-    auto workspace = Open(storage, id, options);
-    workspace->Retire();
+    for (;;) {
+      const auto result = RetireStep(*storage, id, options);
+      if (result == RetireResult::Completed || result == RetireResult::ProtectedRoot) break;
+      if (result != RetireResult::Progressed) storage->WaitForRetry();
+    }
   }
 }
 auto ObjectPageStorage::Capture(uint64_t next_page, std::optional<std::vector<page_id_t>> pages) -> ObjectPageCapture {

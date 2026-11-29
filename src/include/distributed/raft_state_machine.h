@@ -15,6 +15,7 @@
 #include <memory>
 #include <mutex>  // NOLINT(build/c++11)
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -81,6 +82,34 @@ struct PublishedSqlRead {
   uint64_t index_;
   std::vector<std::byte> payload_;
 };
+/** Independent lifetime: asynchronous WorkingState destruction only enqueues an
+ * identity. The maintenance owner drains Collect before releasing storage. */
+class WorkspaceRetirer {
+ public:
+  WorkspaceRetirer(std::weak_ptr<NodeStorage> storage, ObjectPageOptions options)
+      : storage_(std::move(storage)), options_(options) {}
+  void Enqueue(uint64_t space);
+  void Collect(size_t budget, const std::atomic<bool> *cancelled = nullptr);
+  void SetCancelled(bool cancelled) { cancelled_.store(cancelled); }
+  auto Cancellation() const -> const std::atomic<bool> * { return &cancelled_; }
+  auto PendingCount() -> size_t {
+    std::lock_guard lock(mutex_);
+    return pending_.size();
+  }
+  auto Error() -> std::exception_ptr {
+    std::lock_guard lock(mutex_);
+    return error_;
+  }
+
+ private:
+  std::weak_ptr<NodeStorage> storage_;
+  ObjectPageOptions options_;
+  std::mutex mutex_;
+  std::set<uint64_t> pending_;
+  std::atomic<bool> cancelled_{false};
+  bool collecting_{false};
+  std::exception_ptr error_;
+};
 class BusTubRaftStateMachine : public RaftStateMachine {
  public:
   ~BusTubRaftStateMachine() override;
@@ -99,7 +128,9 @@ class BusTubRaftStateMachine : public RaftStateMachine {
    * Request acceptance is not publication. Poll reports worker errors. */
   auto RequestCheckpoint(uint64_t index, uint64_t term) -> bool;
   auto PollCheckpoint() -> uint64_t;
-  void DrainCheckpoint();
+  void DrainCheckpoint() override;
+  void CollectRetiredWorkspaces(size_t budget = 1);
+  auto RetiredWorkspaces() const -> std::shared_ptr<WorkspaceRetirer> { return workspace_retirer_; }
   void SetSnapshotDraining(bool draining) override;
   void SetRaftSnapshotProgress(SnapshotPhase phase, uint64_t index) noexcept override {
     raft_snapshot_progress_.Store(phase, index);
@@ -165,6 +196,7 @@ class BusTubRaftStateMachine : public RaftStateMachine {
       -> std::unique_ptr<WorkingState>;
 
   std::optional<ObjectPageDeployment> page_deployment_;
+  std::shared_ptr<WorkspaceRetirer> workspace_retirer_;
   NodeDirectory *node_directory_;
   std::shared_ptr<DurableStorage> storage_;
   size_t buffer_pool_size_;
@@ -174,7 +206,11 @@ class BusTubRaftStateMachine : public RaftStateMachine {
   // Serializes checkpoint publication/retirement with acquisition of shared
   // snapshot references. Business Apply does not take this mutex.
   std::mutex checkpoint_build_mutex_;
-  std::atomic<bool> snapshot_draining_{false};
+  std::atomic<uint32_t> snapshot_draining_depth_{0};
+  // Boolean projection for existing cancellable page/storage APIs. Serialize
+  // depth transitions so concurrent drain owners cannot clear another's signal.
+  std::mutex snapshot_draining_mutex_;
+  std::atomic<bool> snapshot_cancelled_{false};
   AtomicSnapshotProgress raft_snapshot_progress_;
   AtomicSnapshotProgress checkpoint_progress_;
   mutable uint64_t next_generation_{0};

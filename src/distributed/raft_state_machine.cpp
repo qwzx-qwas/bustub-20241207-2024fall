@@ -117,15 +117,59 @@ void CopySlice(DurableStorage *storage, const SnapshotInput &slice, const std::f
 
 }  // namespace
 
+void WorkspaceRetirer::Enqueue(uint64_t space) {
+  std::lock_guard lock(mutex_);
+  pending_.insert(space);
+}
+void WorkspaceRetirer::Collect(size_t budget, const std::atomic<bool> *cancelled) {
+  auto storage = storage_.lock();
+  if (!storage) return;
+  if (!cancelled) cancelled = &cancelled_;
+  {
+    std::lock_guard lock(mutex_);
+    if (collecting_ || error_) return;
+    collecting_ = true;
+  }
+  try {
+    while (budget-- != 0 && !cancelled_.load() && !cancelled->load()) {
+      uint64_t space;
+      {
+        std::lock_guard lock(mutex_);
+        if (pending_.empty()) break;
+        space = *pending_.begin();
+      }
+      const auto result = ObjectPageStorage::RetireStep(*storage, space, options_, cancelled);
+      if (result == ObjectPageStorage::RetireResult::Completed ||
+          result == ObjectPageStorage::RetireResult::ProtectedRoot) {
+        std::lock_guard lock(mutex_);
+        pending_.erase(space);
+      } else if (result != ObjectPageStorage::RetireResult::Progressed) {
+        break;
+      }
+    }
+  } catch (...) {
+    std::lock_guard lock(mutex_);
+    error_ = std::current_exception();
+    // Fence this coordinator, not GarbageLoop's independent metadata maintenance.
+    LOG_ERROR("workspace retirement failed; further retirement requires recovery");
+  }
+  std::lock_guard lock(mutex_);
+  collecting_ = false;
+}
+void BusTubRaftStateMachine::CollectRetiredWorkspaces(size_t budget) {
+  if (workspace_retirer_) workspace_retirer_->Collect(budget);
+}
+
 struct BusTubRaftStateMachine::WorkingState {
   std::shared_ptr<ObjectPageStorage> object_pages_;
+  std::weak_ptr<WorkspaceRetirer> retirer_;
   std::unique_ptr<DiskManager> disk_manager_;
   std::unique_ptr<BufferPoolManager> buffer_pool_manager_;
   std::unique_ptr<Catalog> catalog_;
   std::unique_ptr<SessionTable> sessions_;
   std::unique_ptr<TransactionManager> transaction_manager_;
   std::unique_ptr<ExecutionEngine> execution_engine_;
-  // Replaced runtime states retire immediately. At process shutdown the durable
+  // Replaced runtime states enqueue retirement without storage IO. At process shutdown the durable
   // workspace registry already makes abandoned cleanup resumable on Open.
   bool retire_on_destruction_{true};
   ~WorkingState() {
@@ -135,7 +179,7 @@ struct BusTubRaftStateMachine::WorkingState {
       }
       if (retire_on_destruction_) {
         try {
-          object_pages_->Retire();
+          if (auto retirer = retirer_.lock()) retirer->Enqueue(object_pages_->Space());
         } catch (const std::exception &e) {
           // The persistent registry keeps cleanup resumable on the next Open.
           LOG_ERROR("working page retirement deferred: %s", e.what());
@@ -220,7 +264,11 @@ void SubmitCheckpoint(NodeStorage &storage, ObjectTransaction &tx, const std::at
       submission.ticket_->Wait();
     } else {
       while (!submission.ticket_->WaitFor(std::chrono::milliseconds(1))) {
-        if (cancelled->load()) submission.ticket_->Cancel();
+        if (cancelled->load()) {
+          submission.ticket_->Cancel();
+          submission.ticket_->Wait();
+          break;
+        }
       }
     }
     const auto &r = submission.ticket_->Result();
@@ -310,8 +358,16 @@ void BusTubRaftStateMachine::DrainCheckpoint() {
   if (checkpoint_->error_) std::rethrow_exception(checkpoint_->error_);
 }
 void BusTubRaftStateMachine::SetSnapshotDraining(bool draining) {
-  if (!draining) DrainCheckpoint();
-  snapshot_draining_.store(draining);
+  std::lock_guard lock(snapshot_draining_mutex_);
+  auto depth = snapshot_draining_depth_.load();
+  if (draining) {
+    if (depth == UINT32_MAX) throw std::overflow_error("snapshot draining depth overflow");
+    ++depth;
+  } else if (depth != 0) {
+    --depth;
+  }
+  snapshot_draining_depth_.store(depth);
+  snapshot_cancelled_.store(depth != 0);
 }
 void BusTubRaftStateMachine::OpenLocalCheckpoint() {
   auto &deployment = *page_deployment_;
@@ -330,6 +386,7 @@ void BusTubRaftStateMachine::OpenLocalCheckpoint() {
   const auto count = frozen->SealedPageCount();
   auto capture = frozen->Capture(count, std::nullopt);
   auto state = std::make_shared<WorkingState>();
+  state->retirer_ = workspace_retirer_;
   state->object_pages_ = ObjectPageStorage::Clone(deployment.storage_, capture);
   state->buffer_pool_manager_ =
       std::make_unique<BufferPoolManager>(buffer_pool_size_, state->object_pages_, deployment.cache_);
@@ -364,14 +421,14 @@ void BusTubRaftStateMachine::BuildLocalCheckpoint(uint64_t requested_index, uint
     std::lock_guard lock(lifecycle_mutex_);
     state = state_;
   }
-  state->buffer_pool_manager_->FlushDirtyPages(state->object_pages_->MaxBatchPages(), &snapshot_draining_);
+  state->buffer_pool_manager_->FlushDirtyPages(state->object_pages_->MaxBatchPages(), &snapshot_cancelled_);
   auto captured = CaptureCheckpoint(requested_index, requested_term, false);
   auto candidate = BuildCheckpoint(*captured, false);
   // A newer installed state/checkpoint may have superseded this local candidate.
-  const auto current = RetrySnapshotRead(*page_deployment_->storage_, snapshot_draining_, [&] {
+  const auto current = RetrySnapshotRead(*page_deployment_->storage_, snapshot_cancelled_, [&] {
     return CheckpointSpace(*page_deployment_->storage_, page_deployment_->pages_.registry_);
   });
-  if (current != candidate->Space()) candidate->Retire();
+  if (current != candidate->Space()) workspace_retirer_->Enqueue(candidate->Space());
   checkpoint_progress_.Store(SnapshotPhase::None, 0);
 }
 auto BusTubRaftStateMachine::CaptureCheckpoint(uint64_t requested_index, uint64_t requested_term, bool exact)
@@ -421,12 +478,12 @@ auto BusTubRaftStateMachine::BuildCheckpoint(CapturedCheckpoint &captured, bool 
   auto &track = raft_snapshot ? raft_snapshot_progress_ : checkpoint_progress_;
   const auto index = record.point_.index_;
   track.Store(SnapshotPhase::Clone, index);
-  auto candidate = ObjectPageStorage::Clone(deployment.storage_, *capture, &snapshot_draining_);
+  auto candidate = ObjectPageStorage::Clone(deployment.storage_, *capture, &snapshot_cancelled_);
   capture.reset();  // Durable sharing now owns all captured persistent content.
   ObjectTransaction tx;
   std::set<uint64_t> domains;
   auto flush = [&] {
-    if (!tx.objects_.empty()) SubmitCheckpoint(*deployment.storage_, tx, &snapshot_draining_);
+    if (!tx.objects_.empty()) SubmitCheckpoint(*deployment.storage_, tx, &snapshot_cancelled_);
     tx = {};
     domains.clear();
   };
@@ -445,7 +502,7 @@ auto BusTubRaftStateMachine::BuildCheckpoint(CapturedCheckpoint &captured, bool 
   }
   flush();
   track.Store(SnapshotPhase::Seal, index);
-  candidate->Seal(pages->next_page_, &snapshot_draining_);
+  candidate->Seal(pages->next_page_, &snapshot_cancelled_);
   pages.reset();
   ByteWriter body;
   body.PutU64(record.point_.index_);
@@ -456,21 +513,21 @@ auto BusTubRaftStateMachine::BuildCheckpoint(CapturedCheckpoint &captured, bool 
                                             CHECKPOINT_LIMIT, "business checkpoint");
   const ObjectKey manifest{candidate->Space(), 0};
   tx.objects_.push_back({ObjectOperation::Create, manifest, 0, ObjectSizeMode::Variable, {}});
-  SubmitCheckpoint(*deployment.storage_, tx, &snapshot_draining_);
+  SubmitCheckpoint(*deployment.storage_, tx, &snapshot_cancelled_);
   for (size_t cursor = 0; cursor < bytes.size();) {
     const auto take = std::min<uint64_t>(deployment.storage_->PageIO().max_write_bytes_, bytes.size() - cursor);
     tx = {};
     ObjectMutation write{ObjectOperation::Append, manifest, 0, ObjectSizeMode::Variable, {}};
     write.bytes_.assign(bytes.begin() + cursor, bytes.begin() + cursor + take);
     tx.objects_.push_back(std::move(write));
-    SubmitCheckpoint(*deployment.storage_, tx, &snapshot_draining_);
+    SubmitCheckpoint(*deployment.storage_, tx, &snapshot_cancelled_);
     cursor += take;
   }
   uint64_t previous = 0;
   track.Store(SnapshotPhase::CheckpointPublish, index);
   // Read the current root outside lifecycle_mutex_ (serialized by checkpoint_build_mutex_)
   // so cold-read pressure never stalls Apply/SQL, then recheck publication conditions under lock.
-  const auto existing_root = RetrySnapshotRead(*deployment.storage_, snapshot_draining_, [&] {
+  const auto existing_root = RetrySnapshotRead(*deployment.storage_, snapshot_cancelled_, [&] {
     return CheckpointSpace(*deployment.storage_, deployment.pages_.registry_);
   });
   {
@@ -481,13 +538,13 @@ auto BusTubRaftStateMachine::BuildCheckpoint(CapturedCheckpoint &captured, bool 
       ByteWriter root;
       root.PutU64(candidate->Space());
       tx = {{}, {{deployment.pages_.registry_, 0, root.Take()}}};
-      SubmitCheckpoint(*deployment.storage_, tx, &snapshot_draining_);
+      SubmitCheckpoint(*deployment.storage_, tx, &snapshot_cancelled_);
       previous = existing_root;
       std::lock_guard lock(checkpoint_->mutex_);
       checkpoint_->published_ = record.point_.index_;
     }
   }
-  if (previous != 0) ObjectPageStorage::Open(deployment.storage_, previous, deployment.pages_)->Retire();
+  if (previous != 0) workspace_retirer_->Enqueue(previous);
   return candidate;
 }
 
@@ -528,11 +585,11 @@ auto BusTubRaftStateMachine::WriteCapturedSnapshot(CapturedCheckpoint &captured,
   for (uint64_t number = 1; number <= (highwater + options.pages_per_object_ - 1) / options.pages_per_object_;
        ++number) {
     const ObjectKey source{space, number};
-    const auto size = RetrySnapshotRead(storage, snapshot_draining_, [&] {
+    const auto size = RetrySnapshotRead(storage, snapshot_cancelled_, [&] {
       return storage.Objects().Describe(source).size_;
     });
     for (uint64_t offset = 0; offset < size;) {
-      const auto ranges = RetrySnapshotRead(storage, snapshot_draining_, [&] {
+      const auto ranges = RetrySnapshotRead(storage, snapshot_cancelled_, [&] {
         return storage.Objects().Resolve(source, offset, size - offset);
       });
       if (ranges.spans_.empty()) throw std::runtime_error("checkpoint mapping made no progress");
@@ -574,7 +631,7 @@ auto BusTubRaftStateMachine::WriteCapturedSnapshot(CapturedCheckpoint &captured,
   uint32_t crc = 0;
   raft_snapshot_progress_.Store(SnapshotPhase::ExportCrc, index);
   for (const auto page : pages) {
-    auto read = RetrySnapshotRead(storage, snapshot_draining_, [&] {
+    auto read = RetrySnapshotRead(storage, snapshot_cancelled_, [&] {
       return storage.ReadObject(storage.Objects(), {space, 1 + static_cast<uint64_t>(page) / options.pages_per_object_},
                                  (page % options.pages_per_object_) * uint64_t{BUSTUB_PAGE_SIZE}, BUSTUB_PAGE_SIZE);
     });
@@ -599,11 +656,11 @@ auto BusTubRaftStateMachine::WriteCapturedSnapshot(CapturedCheckpoint &captured,
             {bytes.begin() + offset, bytes.begin() + offset + take}}},
           {}};
     tx.objects_.front().common_only_ = true;
-    SubmitCheckpoint(storage, tx, &snapshot_draining_);
+    SubmitCheckpoint(storage, tx, &snapshot_cancelled_);
     offset += take;
   }
   tx = {{{ObjectOperation::Resize, destination, size, ObjectSizeMode::Variable, {}}}, {}};
-  SubmitCheckpoint(storage, tx, &snapshot_draining_);
+  SubmitCheckpoint(storage, tx, &snapshot_cancelled_);
   raft_snapshot_progress_.Store(SnapshotPhase::ExportShare, index);
   for (size_t i = 0; i < pages.size();) {
     const auto page = static_cast<uint64_t>(pages[i]);
@@ -614,11 +671,11 @@ auto BusTubRaftStateMachine::WriteCapturedSnapshot(CapturedCheckpoint &captured,
     storage.ShareObjectRangeBatched([&storage] { return storage.Objects(); },
                                     {space, 1 + page / options.pages_per_object_}, destination,
                                     (page % options.pages_per_object_) * BUSTUB_PAGE_SIZE, (end - i) * BUSTUB_PAGE_SIZE,
-                                    header_size + i * BUSTUB_PAGE_SIZE, &snapshot_draining_);
+                                    header_size + i * BUSTUB_PAGE_SIZE, &snapshot_cancelled_);
     i = end;
   }
-  if (RetrySnapshotRead(storage, snapshot_draining_, [&] { return CheckpointSpace(storage, options.registry_); }) != space)
-    frozen->Retire();
+  if (RetrySnapshotRead(storage, snapshot_cancelled_, [&] { return CheckpointSpace(storage, options.registry_); }) != space)
+    workspace_retirer_->Enqueue(frozen->Space());
   // Raft snapshot publication happens in RaftNode::FinishSnapshotCapture().
   raft_snapshot_progress_.Store(SnapshotPhase::ExportDone, index);
   return SharedSnapshotResult{size, Crc32cCombine(Crc32c(bytes), crc, uint64_t{pages.size()} * BUSTUB_PAGE_SIZE)};
@@ -649,6 +706,7 @@ auto BusTubRaftStateMachine::BuildSnapshotState(const SnapshotInput &payload, ui
   storage_->RemoveTree(directory);
   storage_->CreateDirectories(directory);
   auto state = std::make_unique<WorkingState>();
+  state->retirer_ = workspace_retirer_;
   if (page_deployment_) {
     state->object_pages_ = ObjectPageStorage::Create(page_deployment_->storage_, page_deployment_->pages_);
     state->buffer_pool_manager_ =
@@ -849,6 +907,7 @@ auto BusTubRaftStateMachine::OpenObjectPages(NodeDirectory *directory, std::shar
   auto result =
       std::shared_ptr<BusTubRaftStateMachine>(new BusTubRaftStateMachine(directory, std::move(storage), frames));
   deployment.cache_.memory_budget_ = deployment.storage_->MemoryBudget();
+  result->workspace_retirer_ = std::make_shared<WorkspaceRetirer>(deployment.storage_, deployment.pages_);
   result->page_deployment_ = std::move(deployment);
   if (result->page_deployment_->storage_->SupportsObjectSharing()) {
     result->OpenLocalCheckpoint();
@@ -874,6 +933,7 @@ void BusTubRaftStateMachine::InitializeEmpty() {
   active_directory_ = runtime_directory_ / GenerationName(next_generation_++);
   storage_->CreateDirectories(active_directory_);
   auto state = std::make_unique<WorkingState>();
+  state->retirer_ = workspace_retirer_;
   if (page_deployment_) {
     state->object_pages_ = ObjectPageStorage::Create(page_deployment_->storage_, page_deployment_->pages_);
     state->buffer_pool_manager_ =
@@ -956,6 +1016,7 @@ auto BusTubRaftStateMachine::OpenWorkingState(uint64_t last_included_index, cons
                                               const std::vector<std::byte> &session_bytes,
                                               const std::filesystem::path &directory) -> std::unique_ptr<WorkingState> {
   auto state = std::make_unique<WorkingState>();
+  state->retirer_ = workspace_retirer_;
   if (page_deployment_) {
     state->object_pages_ = ObjectPageStorage::Create(page_deployment_->storage_, page_deployment_->pages_);
     state->buffer_pool_manager_ =

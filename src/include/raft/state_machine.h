@@ -106,6 +106,7 @@ class RaftStateMachine {
   virtual auto LocalRecoveryPoint() const -> std::optional<StateMachineRecoveryPoint> { return std::nullopt; }
   /** Cancel only rejected snapshot admission retries while the protocol drains. */
   virtual void SetSnapshotDraining(bool draining) {}
+  virtual void DrainCheckpoint() {}
   virtual void SetRaftSnapshotProgress(SnapshotPhase phase, uint64_t index) noexcept {}
   virtual void WriteSnapshot(const SnapshotAppend &append) const = 0;
   virtual auto SupportsSharedSnapshot(const NodeStorage &storage, uint64_t index) const -> bool { return false; }

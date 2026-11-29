@@ -188,8 +188,18 @@ void RaftNode::Drain() {
     }
     ~StorageDrainingGuard() { if (store_) store_->LeaveDraining(); }
   } storage_draining(snapshot_store_.get());
-  draining_ = true;
-  state_machine_->SetSnapshotDraining(true);
+  struct SnapshotDrainingGuard {
+    RaftStateMachine &machine_;
+    bool &draining_;
+    SnapshotDrainingGuard(RaftStateMachine &machine, bool &draining) : machine_(machine), draining_(draining) {
+      draining_ = true;
+      machine_.SetSnapshotDraining(true);
+    }
+    ~SnapshotDrainingGuard() {
+      machine_.SetSnapshotDraining(false);
+      draining_ = false;
+    }
+  } snapshot_draining(*state_machine_, draining_);
   pending_messages_.clear();
   while (operation_ || snapshot_build_) {
     Poll();
@@ -198,8 +208,7 @@ void RaftNode::Drain() {
   business_tasks_->Drain();
   storage_tasks_->Drain();
   if (snapshot_tasks_) snapshot_tasks_->Drain();
-  state_machine_->SetSnapshotDraining(false);
-  draining_ = false;
+  state_machine_->DrainCheckpoint();
 }
 
 void RaftNode::HeartbeatWhileBusy() {

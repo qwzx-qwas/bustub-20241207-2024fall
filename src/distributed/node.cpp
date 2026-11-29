@@ -320,7 +320,10 @@ void DistributedNode::Start() {
     }
     if (object_storage_) {
       std::weak_ptr<RaftObjectStorage> owner = object_storage_;
-      local_storage_->SetStoreMaintenance([owner] {
+      auto retirer = state_machine_->RetiredWorkspaces();
+      if (retirer) retirer->SetCancelled(false);
+      local_storage_->SetStoreMaintenance([owner, retirer] {
+        if (retirer) retirer->Collect(1, retirer->Cancellation());
         if (auto store = owner.lock()) store->Collect(1);
       });
     }
@@ -378,6 +381,14 @@ void DistributedNode::Stop() {
     object_storage_->EnterDraining();
     storage_draining_ = true;
   }
+  if (auto retirer = state_machine_->RetiredWorkspaces()) retirer->SetCancelled(true);
+  struct SnapshotDrainingGuard {
+    BusTubRaftStateMachine &machine_;
+    explicit SnapshotDrainingGuard(BusTubRaftStateMachine &machine) : machine_(machine) {
+      machine_.SetSnapshotDraining(true);
+    }
+    ~SnapshotDrainingGuard() { machine_.SetSnapshotDraining(false); }
+  } snapshot_draining(*state_machine_);
   try {
     // Stop Store callbacks first: their accepted pre-Journal work now cancels,
     // and no new cleanup IO is admitted. GarbageLoop's metadata writeback stays

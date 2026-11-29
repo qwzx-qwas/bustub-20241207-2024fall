@@ -1,6 +1,7 @@
 #include "object_snapshot_store.h"
 #include <algorithm>
 #include <stdexcept>
+#include <utility>
 #include "common/byte_codec.h"
 #include "recovery/page_snapshot.h"
 namespace bustub {
@@ -186,12 +187,12 @@ auto ObjectSnapshotStore::PrepareCapture(uint64_t index, uint64_t term, RaftStat
     candidate->index_ = index;
     candidate->term_ = term;
     candidate->build_ = [storage = storage_, body, writer = std::move(writer)]() mutable {
-      const auto result = writer(*storage->storage_, storage->Key(body->object_), storage->options_.max_snapshot_bytes_);
+      auto run = std::exchange(writer, {});
+      const auto result = run(*storage->storage_, storage->Key(body->object_), storage->options_.max_snapshot_bytes_);
       body->info_.payload_size_ = result.size_;
       body->info_.payload_checksum_ = result.checksum_;
       body->info_.snapshot_id_ = std::to_string(body->info_.last_included_index_) + "-" +
                                 std::to_string(body->info_.last_included_term_) + "-" + std::to_string(result.checksum_);
-      writer = {};  // Release dirty copies and old working-state ownership after construction.
     };
     candidate->publish_ = [this, body] { return Publish(*body, true); };
     candidate->cancel_ = [storage = storage_, body] {

@@ -87,6 +87,11 @@ class ObjectPageCapture {
  * create a fresh space; Open only accepts its explicit persistent identity. */
 class ObjectPageStorage : public PageStorage {
  public:
+  enum class RetireResult { Completed, Progressed, Yielded, SpaceUnavailable, ProtectedRoot };
+  /** One bounded transaction, without opening/reclaiming the workspace. The
+   * caller serializes retirement of an abandoned (never republished) identity. */
+  static auto RetireStep(NodeStorage &storage, uint64_t space, const ObjectPageOptions &options,
+                         const std::atomic<bool> *cancelled = nullptr) -> RetireResult;
   static auto Create(std::shared_ptr<NodeStorage> storage, ObjectPageOptions options,
                      const std::atomic<bool> *cancelled = nullptr)
       -> std::shared_ptr<ObjectPageStorage>;

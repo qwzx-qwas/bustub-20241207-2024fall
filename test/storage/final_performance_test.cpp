@@ -1366,6 +1366,290 @@ auto RetirementNodeConfig(DeviceFixture &f) -> DistributedNodeConfig {
 }
 }  // namespace
 
+namespace {
+void S1Submit(NodeStorage &storage, ObjectTransaction tx) {
+  for (auto &mutation : tx.objects_) {
+    if (mutation.operation_ == ObjectOperation::Write) mutation.common_only_ = true;
+  }
+  auto submitted = storage.SubmitObjects(tx);
+  ASSERT_EQ(submitted.admission_, IOAdmission::Accepted);
+  submitted.ticket_->Wait();
+  Durable(submitted.ticket_->Result());
+}
+void S1ExpectWorkspaceRemoved(NodeStorage &storage, uint64_t space, ObjectPageOptions options, uint64_t objects) {
+  EXPECT_FALSE(storage.Objects().Control(options.registry_, space));
+  EXPECT_TRUE(storage.Objects().Controls({space, 0}, 0, 16).empty());
+  for (uint64_t number = 0; number <= objects; ++number) {
+    EXPECT_THAT([&] { storage.Objects().Describe({space, number}); },
+                testing::Throws<ObjectMappingError>(testing::Property(&ObjectMappingError::Code,
+                                                                      ObjectMappingErrorCode::NotFound)));
+  }
+}
+// The writer owns real mapping roots and read leases, with only a weak observer
+// in the test. Keep SnapshotCapture alive after failure, just as Raft does until
+// FinishSnapshotCapture gets its next protocol turn.
+class S1FailingCapture : public KvStateMachine {
+ public:
+  struct Resources {
+    ObjectMappingSnapshot view_;
+    ObjectReadLease lease_;
+    ObjectPageCapture pages_;
+  };
+  std::shared_ptr<ObjectPageStorage> pages_;
+  std::weak_ptr<Resources> captured_;
+  bool cancel_{false};
+  auto SupportsSharedSnapshot(const NodeStorage &, uint64_t) const -> bool override { return true; }
+  auto CaptureSharedSnapshot(NodeStorage &storage, uint64_t, uint64_t) -> SharedSnapshotWriter override {
+    auto view = storage.Objects();
+    auto resources = std::make_shared<Resources>(Resources{
+        view, storage.ProtectObject(view, {pages_->Space(), 1}, 0, BUSTUB_PAGE_SIZE),
+        pages_->Capture(1, std::nullopt)});
+    captured_ = resources;
+    return [resources, cancel = cancel_](NodeStorage &, const ObjectKey &, uint64_t) -> SharedSnapshotResult {
+      if (cancel) throw ObjectRetryCancelled();
+      throw std::runtime_error("S1 capture failure");
+    };
+  }
+};
+}  // namespace
+
+TEST(FinalPerformanceTest, S1CaptureFailureReleasesViewsAndReadLeasesBeforeFinish) {
+  for (const bool cancel : {false, true}) {
+    SCOPED_TRACE(cancel);
+    RetirementFixture f;
+    auto storage = OpenStorage(f);
+    auto objects = RaftObjectStorage::Create(storage, f.config.deployment_.space_, f.config.deployment_.raft_);
+    auto snapshots = SnapshotStore::OpenObjects(objects);
+    S1FailingCapture machine;
+    machine.cancel_ = cancel;
+    machine.pages_ = ObjectPageStorage::Create(storage, {16, {f.config.deployment_.space_, 5}});
+    machine.pages_->EnsurePages(1);
+    const ObjectKey key{machine.pages_->Space(), 1};
+    S1Submit(*storage, {{{ObjectOperation::Write, key, 0, ObjectSizeMode::Variable,
+                         std::vector<std::byte>(BUSTUB_PAGE_SIZE, std::byte{7})}}, {}});
+    const auto allocation = storage->Objects().Resolve(key, 0, BUSTUB_PAGE_SIZE).spans_.front().data_->allocation_;
+    auto capture = snapshots->PrepareCapture(1, 3, machine);
+    ASSERT_TRUE(capture);
+    ASSERT_FALSE(machine.captured_.expired());
+    Durable(storage->RemoveObject(storage->Objects(), key));
+    const auto pinned = storage->ReclaimObject(storage->Objects(), key, allocation);
+    EXPECT_GT(pinned.pinned_bytes_, 0U);
+    EXPECT_EQ(pinned.released_bytes_, 0U);
+    if (cancel) {
+      EXPECT_THROW(capture->build_(), ObjectRetryCancelled);
+    } else {
+      EXPECT_THAT([&] { capture->build_(); },
+                  testing::ThrowsMessage<std::runtime_error>(testing::HasSubstr("S1 capture failure")));
+    }
+    EXPECT_TRUE(machine.captured_.expired());
+    const auto released = storage->ReclaimObject(storage->Objects(), key, allocation);
+    ASSERT_TRUE(released.commit_);
+    Durable(*released.commit_);
+    EXPECT_GT(released.released_bytes_, 0U);
+    EXPECT_EQ(released.pinned_bytes_, 0U);
+    ASSERT_TRUE(capture->build_);  // Neither finish, cancellation nor destruction released the resources.
+    capture->cancel_();
+    capture.reset();
+    machine.pages_.reset();
+    snapshots.reset();
+    objects.reset();
+    storage->Close();
+  }
+}
+
+TEST(FinalPerformanceTest, S1RetireStepResumesPartialWorkspaceAndProtectsRecoveryRoot) {
+  RetirementFixture f;
+  auto storage = OpenStorage(f);
+  const ObjectPageOptions options{1, {f.config.deployment_.space_, 5}};
+  auto pages = ObjectPageStorage::Create(storage, options);
+  pages->EnsurePages(3);
+  pages->Seal(3);
+  const auto space = pages->Space();
+  S1Submit(*storage, {{{ObjectOperation::Create, {space, 0}, 0, ObjectSizeMode::Variable, {}}},
+                     {{{space, 0}, 2, std::vector<std::byte>{std::byte{1}, std::byte{1}}}}});
+  const auto descriptor = storage->Objects().Control({space, 0}, 0);
+  ByteWriter root;
+  root.PutU64(space);
+  S1Submit(*storage, {{}, {{options.registry_, 0, root.Take()}}});
+  using Result = ObjectPageStorage::RetireResult;
+  EXPECT_EQ(ObjectPageStorage::RetireStep(*storage, space, options), Result::ProtectedRoot);
+  EXPECT_EQ(storage->Objects().Control({space, 0}, 0), descriptor);
+  EXPECT_NO_THROW(storage->Objects().Describe({space, 0}));
+  EXPECT_NO_THROW(storage->Objects().Describe({space, 3}));
+  S1Submit(*storage, {{}, {{options.registry_, 0, std::nullopt}}});
+  // A crash may leave a sealed descriptor while manifest and a page object are
+  // already gone. Open() is neither necessary nor safe for this cleanup path.
+  Durable(storage->RemoveObject(storage->Objects(), {space, 0}));
+  Durable(storage->RemoveObject(storage->Objects(), {space, 3}));
+  Durable(storage->ResizeObject(storage->Objects(), {space, 2}, 0));
+  pages.reset();
+  std::atomic<bool> cancelled{true};
+  EXPECT_EQ(ObjectPageStorage::RetireStep(*storage, space, options, &cancelled), Result::Yielded);
+  EXPECT_EQ(storage->Objects().Control({space, 0}, 0), descriptor);
+  WorkspaceRetirer retirer(storage, options);
+  retirer.Enqueue(space);
+  retirer.Enqueue(space);  // Repeated enqueue cannot create duplicate retirement owners.
+  EXPECT_EQ(retirer.PendingCount(), 1U);
+  ASSERT_TRUE(AwaitRetirement([&] {
+    retirer.Collect(1);
+    return retirer.Error() || retirer.PendingCount() == 0;
+  }));
+  EXPECT_FALSE(retirer.Error());
+  S1ExpectWorkspaceRemoved(*storage, space, options, 3);
+  EXPECT_EQ(ObjectPageStorage::RetireStep(*storage, space, options), Result::Completed);
+  EXPECT_EQ(ObjectPageStorage::RetireStep(*storage, space, options), Result::Completed);
+  storage->Close();
+}
+
+TEST(FinalPerformanceTest, S1WorkingStateRetirementDoesNotBlockStopUnderMetadataPressure) {
+  RetirementFixture f;
+  f.config.deployment_.storage_.metadata_.max_live_pages_ = 32;
+  {
+    auto storage = OpenStorage(f);
+    RaftObjectStorage::Create(storage, f.config.deployment_.space_, f.config.deployment_.raft_);
+    storage->Close();
+  }
+  auto node = DistributedNode::Open(RetirementNodeConfig(f));
+  auto storage = DistributedNodeTestPeer::Storage(*node);
+  auto &machine = DistributedNodeTestPeer::StateMachine(*node);
+  const ObjectPageOptions options{f.config.deployment_.pages_->pages_per_object_,
+                                  {f.config.deployment_.space_, 5}};
+  const auto entries = storage->Objects().Controls(options.registry_, 1, 16);
+  ASSERT_EQ(entries.size(), 1U);
+  const auto old_space = entries.front().item_;
+  ApplySql(machine, 1, "CREATE TABLE t(id int PRIMARY KEY, v int);");
+  ApplySql(machine, 2, "INSERT INTO t VALUES (1, 10);");
+  std::vector<std::byte> bytes;
+  machine.WriteSnapshot([&](const auto &part) { bytes.insert(bytes.end(), part.begin(), part.end()); });
+  const SnapshotInput input{0, bytes.size(), [&bytes](uint64_t offset, size_t size) {
+                              return std::vector<std::byte>(bytes.begin() + offset, bytes.begin() + offset + size);
+                            }};
+  auto prepared = machine.PrepareSnapshot(input, 2);
+  // Populate an unused tail page of the old workspace so reclamation must free
+  // a real allocation, not merely remove a descriptor for an all-hole object.
+  const ObjectKey old_page{old_space, 1};
+  const auto tail = uint64_t{options.pages_per_object_ - 1} * BUSTUB_PAGE_SIZE;
+  S1Submit(*storage, {{{ObjectOperation::Write, old_page, tail, ObjectSizeMode::Variable,
+                       std::vector<std::byte>(BUSTUB_PAGE_SIZE, std::byte{7})}}, {}});
+  const auto allocation = storage->Objects().Resolve(old_page, tail, BUSTUB_PAGE_SIZE).spans_.front().data_->allocation_;
+  std::optional<ObjectReadLease> old_read(storage->ProtectObject(storage->Objects(), old_page, tail, BUSTUB_PAGE_SIZE));
+  auto retirer = machine.RetiredWorkspaces();
+  ASSERT_TRUE(retirer);
+  ASSERT_EQ(retirer->PendingCount(), 0U);
+  RetirementPressure pressure(storage);
+  node->Start();
+  pressure.Saturate();
+  EXPECT_THROW(storage->Commit(storage->Read(), {{{42, 0, 999}, std::vector<std::byte>{std::byte{99}}}}), MetadataCommitBusy);
+  auto stopped = std::async(std::launch::async, [&] {
+    // Prepare allocated everything before pressure. Install + destruction now
+    // exercise the real WorkingState destructor, immediately followed by Stop.
+    {
+      auto lock = DistributedNodeTestPeer::LockIdle(*node);
+      prepared->Install();
+      prepared.reset();
+    }
+    node->Stop();
+  });
+  const auto status = stopped.wait_for(std::chrono::seconds(2));
+  EXPECT_EQ(status, std::future_status::ready);
+  if (status == std::future_status::ready) {
+    EXPECT_NO_THROW(stopped.get());
+    EXPECT_EQ(retirer->PendingCount(), 1U);
+    EXPECT_FALSE(retirer->Error());
+    EXPECT_THROW(storage->Commit(storage->Read(), {{{42, 0, 999}, std::vector<std::byte>{std::byte{98}}}}), MetadataCommitBusy);
+  }
+  pressure.Release();  // A regression can unwind instead of hanging the test's future destructor.
+  if (stopped.valid()) EXPECT_NO_THROW(stopped.get());
+  EXPECT_TRUE(storage->Objects().Control(options.registry_, old_space));
+  node->Start();
+  EXPECT_FALSE(retirer->Cancellation()->load());
+  ASSERT_TRUE(AwaitRetirement([&] {
+    machine.CollectRetiredWorkspaces(1);
+    return retirer->Error() || retirer->PendingCount() == 0;
+  }));
+  EXPECT_FALSE(retirer->Error());
+  S1ExpectWorkspaceRemoved(*storage, old_space, options, 1);
+  EXPECT_EQ(storage->Objects().Controls(options.registry_, 1, 16).size(), 1U);
+  EXPECT_EQ(ClientQueryResultCodec::Decode(machine.ExecuteReadSql("SELECT v FROM t;", 2).payload_).rows_,
+            (std::vector<std::vector<std::string>>{{"10"}}));
+  node->Stop();  // Join maintenance before observing the final physical release.
+  EXPECT_GT(storage->ReclaimObject(storage->Objects(), old_page, allocation).pinned_bytes_, 0U);
+  old_read.reset();
+  const auto before = storage->Usage().data_.committed_bytes_;
+  const auto reclaimed = storage->ReclaimObject(storage->Objects(), old_page, allocation);
+  ASSERT_TRUE(reclaimed.commit_);
+  Durable(*reclaimed.commit_);
+  EXPECT_GT(reclaimed.released_bytes_, 0U);
+  EXPECT_EQ(reclaimed.pinned_bytes_, 0U);
+  EXPECT_EQ(storage->Usage().data_.committed_bytes_, before - reclaimed.released_bytes_);
+  EXPECT_FALSE(DistributedNodeTestPeer::FatalError(*node));
+  node.reset();
+}
+
+TEST(FinalPerformanceTest, S1NestedSnapshotDrainingKeepsCancellationUntilLastOwner) {
+  RetirementFixture f;
+  auto storage = OpenStorage(f);
+  auto files = std::make_shared<PosixDurableStorage>();
+  auto directory = NodeDirectory::Open(f.root / "business", files);
+  auto machine = BusTubRaftStateMachine::OpenObjectPages(
+      directory.get(), files, 64, {storage, {16, {f.config.deployment_.space_, 5}}, f.config.deployment_.pages_->cache_});
+  ApplySql(*machine, 1, "CREATE TABLE t(id int PRIMARY KEY);");
+  auto first = machine->CaptureSharedSnapshot(*storage, 1, 3);
+  auto second = machine->CaptureSharedSnapshot(*storage, 1, 3);
+  const ObjectKey destination{f.config.deployment_.space_, 99};
+  machine->SetSnapshotDraining(true);
+  machine->SetSnapshotDraining(true);
+  EXPECT_THROW(first(*storage, destination, 1024 * 1024), ObjectRetryCancelled);
+  first = {};
+  machine->SetSnapshotDraining(false);
+  EXPECT_THROW(second(*storage, destination, 1024 * 1024), ObjectRetryCancelled);
+  second = {};
+  machine->SetSnapshotDraining(false);
+  ASSERT_TRUE(machine->RequestCheckpoint(1, 3));
+  EXPECT_NO_THROW(machine->DrainCheckpoint());
+  EXPECT_EQ(machine->PollCheckpoint(), 1U);
+  machine.reset();
+  storage->Close();
+}
+
+TEST(FinalPerformanceTest, S1RaftDrainJoinsCheckpointBeforeClearingCancellation) {
+  class DrainOrderMachine : public KvStateMachine {
+   public:
+    std::vector<std::string> events_;
+    bool draining_{false}, fail_{false};
+    void SetSnapshotDraining(bool draining) override {
+      draining_ = draining;
+      events_.push_back(draining ? "enter" : "leave");
+    }
+    void DrainCheckpoint() override {
+      EXPECT_TRUE(draining_);
+      events_.push_back("checkpoint");
+      if (fail_) throw std::runtime_error("S1 checkpoint failure");
+    }
+  };
+  RetirementFixture f;
+  auto files = std::make_shared<PosixDurableStorage>();
+  auto machine = std::make_shared<DrainOrderMachine>();
+  auto transport = std::make_shared<InMemoryRaftTransport>();
+  auto stable = StableStore::Open(f.root / "raft", files);
+  auto log = LogStore::Open(f.root / "raft/log", files, 0);
+  auto snapshots = SnapshotStore::Open(f.root / "raft/snapshots", files);
+  SynchronousTestNode node(RaftNodeConfig{1, {1, 2, 3}, 100, 300, 50, "S1-drain"}, transport,
+                           std::move(stable), std::move(log), machine, std::move(snapshots));
+  for (const bool fail : {false, true}) {
+    machine->events_.clear();
+    machine->fail_ = fail;
+    if (fail) {
+      EXPECT_THROW(node.Drain(), std::runtime_error);
+    } else {
+      EXPECT_NO_THROW(node.Drain());
+    }
+    EXPECT_EQ(machine->events_, (std::vector<std::string>{"enter", "checkpoint", "leave"}));
+    EXPECT_FALSE(machine->draining_);
+  }
+  machine->fail_ = false;
+}
+
 TEST(FinalPerformanceTest, A5ReplaceBodyFailureRetiresOrDefersCandidates) {
   for (const bool draining : {false, true}) {
     SCOPED_TRACE(draining);
