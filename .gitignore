@@ -268,3 +268,10 @@ docs/dev
 
 # Versioned deployment example; node-local configs remain ignored.
 !docs/storage_redesign/node-storage.example.conf
+
+# Python caches, versioned shared libs, and core dumps at any depth.
+__pycache__/
+*.pyo
+*.so.*
+core
+core.[0-9]*

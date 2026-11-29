@@ -22,7 +22,7 @@ from adapter import ADAPTER_VERSION, Adapter, RequestFailure
 from content import C1_WORKLOAD_VERSION, CONTENT_VERSION, PERFORMANCE_VERSION, SEED
 from report import summarize, summarize_arrivals, summarize_resources, summarize_space, summarize_logical, summarize_runs
 from delivery import LogicalFailure, PerformanceIO
-from runtime import (Cluster, Control, Driver, EnvironmentLimit, GIB, Monitor, memory_sample,
+from runtime import (Cluster, Control, DiagnosticStop, Driver, EnvironmentLimit, GIB, Monitor, memory_sample,
                      write_json)
 from correctness import c1, c2, c3, c4, c5
 from faults import NotCovered
@@ -151,9 +151,11 @@ def run_one(args, config, root):
     started = time.monotonic()
     try:
         cluster = Cluster(args.build, root, config)
-        driver = Driver(args.build / "test/storage-e2e-driver", root, control)
+        driver = Driver(args.build / "test/storage-e2e-driver", root, control,
+                        p3_diagnostic=config.get("p3_diagnostics", False))
         cluster.driver = driver
-        monitor = Monitor(root, args.output, cluster, driver.process.pid, control)
+        monitor = Monitor(root, args.output, cluster, driver.process.pid, control,
+                          p3_fatal_tail=config.get("p3_diagnostics", False))
         endpoints = [f"127.0.0.1:{config['port_base'] + 100 + node}" for node in (1, 2, 3)]
         adapter = Adapter(driver, endpoints)
         adapter.discover(min(control.deadline, time.monotonic() + 60))
@@ -165,6 +167,9 @@ def run_one(args, config, root):
             result.update({"C2": c2, "C3": c3, "C4": c4, "C5": c5, "P3": p3, "P4": p4}[config["scenario"]](
                 adapter, root, config, control, cluster))
         control.check()
+    except DiagnosticStop as error:
+        result.update(status="diagnostic_stopped_after_two_fatals", error=str(error),
+                      business_validated=False, measurement_complete=False)
     except LogicalFailure as error:
         stage = delivery.stage_name if delivery else "startup"
         # The context restored its parent; retain the persisted stage boundary.
@@ -274,6 +279,7 @@ def main():
     parser.add_argument("--build", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True, help="new directory; never overwritten or deleted")
     parser.add_argument("--role", choices=("qualification", "baseline"), required=True)
+    parser.add_argument("--p3-diagnostics", action="store_true", help="enable bounded diagnostics for P3 qualification")
     parser.add_argument("--port-base", type=int, required=True)
     parser.add_argument("--clients", type=int, choices=(1, 2, 4, 8), default=1)
     parser.add_argument("--matrix", action="store_true", help="P1 distribution/repeats; P2 concurrency/repeats; C2 seeds; C3/C5 variants")
@@ -294,6 +300,8 @@ def main():
     args = parser.parse_args()
     args.build = args.build.resolve()
     args.output = args.output.absolute()
+    if args.p3_diagnostics and (args.scenario != "P3" or args.role != "qualification"):
+        parser.error("--p3-diagnostics requires P3 qualification")
     if args.seconds != 180 and args.scenario not in ("P1", "P2"):
         parser.error("--seconds changes only P1/P2 windows; P3/P4 use their fixed scenario timelines")
     if args.clients != 1 and args.scenario != "P2":
@@ -372,6 +380,7 @@ def main():
         for clients, repeat, variant in points:
             config = {"format_version": 1, "content_version": CONTENT_VERSION, "adapter_version": ADAPTER_VERSION,
                       "scenario": args.scenario, "variant": variant, "role": args.role,
+                      "p3_diagnostics": args.p3_diagnostics,
                       "c1_workload_version": C1_WORKLOAD_VERSION if args.scenario == "C1" else None,
                       "performance_version": PERFORMANCE_VERSION if args.scenario.startswith("P") else None,
                       "rate": args.rate, "rate_mode": args.rate_mode, "rate_source_sha256": args.rate_source_sha256,

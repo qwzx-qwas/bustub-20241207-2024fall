@@ -241,15 +241,21 @@ void TcpRaftTransport::Start(Receiver receiver) {
   if (!receiver) {
     throw std::runtime_error("TCP Raft transport needs a receiver");
   }
-  std::lock_guard lock(mutex_);
+  std::unique_lock lock(mutex_);
   if (running_) {
     throw std::runtime_error("TCP Raft transport is already running");
   }
   listen_fd_ = OpenListener(&listen_endpoint_);
   receiver_ = std::move(receiver);
   running_ = true;
-  receive_thread_ = std::thread([this] { ReceiveLoop(); });
-  for (auto &[id, sender] : senders_) sender->thread_ = std::thread([this, id] { SendLoop(id); });
+  try {
+    receive_thread_ = std::thread([this] { ReceiveLoop(); });
+    for (auto &[id, sender] : senders_) sender->thread_ = std::thread([this, id] { SendLoop(id); });
+  } catch (...) {
+    lock.unlock();
+    Stop();
+    throw;
+  }
 }
 
 void TcpRaftTransport::Stop() {

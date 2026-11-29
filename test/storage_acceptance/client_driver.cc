@@ -1,23 +1,31 @@
 // Test-only persistent bridge. Business content lives in Python; network framing
 // and validation remain owned by the production client. No SQL engine shortcuts.
 
+#include <array>
+#include <atomic>
 #include <charconv>
 #include <chrono>              // NOLINT(build/c++11)
 #include <condition_variable>  // NOLINT(build/c++11)
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <deque>
+#include <fcntl.h>
 #include <iostream>
+#include <optional>
 #include <mutex>  // NOLINT(build/c++11)
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <sys/mman.h>
 #include <thread>  // NOLINT(build/c++11)
 #include <utility>
 #include <vector>
 
 #include "distributed/client.h"
 #include "distributed/session_table.h"
+#include "p3_turnover.h"
 
 namespace {
 
@@ -27,7 +35,7 @@ auto Now() -> uint64_t {
           .count());
 }
 
-auto Number(const std::string &text) -> uint64_t {
+auto Number(std::string_view text) -> uint64_t {
   uint64_t result = 0;
   const auto parsed = std::from_chars(text.data(), text.data() + text.size(), result);
   if (text.empty() || parsed.ec != std::errc() || parsed.ptr != text.data() + text.size()) {
@@ -149,8 +157,20 @@ auto Parse(const std::string &line) -> Request {
 
 class Driver {
  public:
-  explicit Driver(size_t workers) {
+  explicit Driver(size_t workers, int diagnostic_fd, bustub::P3DiagnosticSelection *selection) {
     try {
+      if (diagnostic_fd >= 0) {
+        turnover_.emplace(diagnostic_fd, selection);
+        timer_ = std::thread([this] {
+          while (!stop_timer_.load(std::memory_order_relaxed)) {
+            {
+              std::lock_guard<std::mutex> lock(turnover_mutex_);
+              turnover_->Tick(Now());
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+          }
+        });
+      }
       for (size_t index = 0; index < workers; index++) {
         workers_.emplace_back([this] { Work(); });
       }
@@ -163,6 +183,7 @@ class Driver {
       for (auto &worker : workers_) {
         worker.join();
       }
+      StopTimer();
       throw;
     }
   }
@@ -176,6 +197,34 @@ class Driver {
     for (auto &worker : workers_) {
       worker.join();
     }
+    StopTimer();
+  }
+
+  auto Diagnostic(const std::string &line) -> bool {
+    if (!turnover_ || line.compare(0, 3, "P3\t") != 0) {
+      return false;
+    }
+    std::lock_guard<std::mutex> lock(turnover_mutex_);
+    if (line == "P3\tACTIVE") {
+      turnover_->Active(Now());
+    } else if (line == "P3\tIDLE") {
+      turnover_->Idle(Now());
+    } else if (constexpr std::string_view prefix = "P3\tCONFIRM\t"; line.compare(0, prefix.size(), prefix) == 0) {
+      auto values = std::string_view(line).substr(prefix.size());
+      std::array<uint64_t, 6> fields{};
+      for (size_t i = 0; i < fields.size(); ++i) {
+        const auto separator = values.find('\t');
+        if ((separator == std::string_view::npos) != (i + 1 == fields.size())) {
+          throw std::runtime_error("invalid turnover confirmation");
+        }
+        fields[i] = Number(values.substr(0, separator));
+        if (separator != std::string_view::npos) values.remove_prefix(separator + 1);
+      }
+      turnover_->Confirm(Now(), fields[0], fields[1], fields[2], fields[3], fields[4], fields[5]);
+    } else {
+      throw std::runtime_error("invalid turnover diagnostic mark");
+    }
+    return true;
   }
 
   void Submit(Request request) {
@@ -185,11 +234,22 @@ class Driver {
     }
     std::unique_lock<std::mutex> lock(queue_mutex_);
     space_.wait(lock, [this] { return queue_.size() < 8; });
+    if (turnover_ && request.client == bustub::P3DiagnosticSelection::CLIENT && request.kind == "WRITE") {
+      std::lock_guard<std::mutex> guard(turnover_mutex_);
+      turnover_->Accept(Now(), request.request, request.correlation);
+    }
     queue_.push_back(std::move(request));
     available_.notify_one();
   }
 
  private:
+  void StopTimer() {
+    if (timer_.joinable()) {
+      stop_timer_.store(true, std::memory_order_relaxed);
+      timer_.join();
+    }
+  }
+
   static auto Base(const Request &request, const std::string &event) -> std::string {
     return "{\"format_version\":1,\"correlation\":" + std::to_string(request.correlation) +
            ",\"event\":" + Json(event) + ",\"kind\":" + Json(request.kind) +
@@ -225,6 +285,10 @@ class Driver {
       const auto response =
           bustub::DistributedClient::Send(bustub::TcpEndpoint::Parse(request.endpoint), message, request.timeout);
       returned = Now();
+      if (turnover_ && request.client == bustub::P3DiagnosticSelection::CLIENT && request.kind == "WRITE") {
+        std::lock_guard<std::mutex> guard(turnover_mutex_);
+        turnover_->Return(Now(), request.correlation, true);
+      }
       std::ostringstream out;
       out << Base(request, "return") << ",\"call_ns\":" << start << ",\"return_ns\":" << returned
           << ",\"status\":" << Json(Status(response.status_)) << ",\"node_id\":" << response.node_id_
@@ -265,6 +329,10 @@ class Driver {
       if (returned == 0) {
         returned = Now();
       }
+      if (turnover_ && request.client == bustub::P3DiagnosticSelection::CLIENT && request.kind == "WRITE") {
+        std::lock_guard<std::mutex> guard(turnover_mutex_);
+        turnover_->Return(Now(), request.correlation, false);
+      }
       Emit(Base(request, "error") + ",\"call_ns\":" + std::to_string(start) +
            ",\"return_ns\":" + std::to_string(returned) + ",\"error\":" + Json(error.what()) + "}");
     }
@@ -281,6 +349,10 @@ class Driver {
       queue_.pop_front();
       space_.notify_one();
       lock.unlock();
+      if (turnover_ && request.client == bustub::P3DiagnosticSelection::CLIENT && request.kind == "WRITE") {
+        std::lock_guard<std::mutex> guard(turnover_mutex_);
+        turnover_->Dequeue(Now(), request.correlation);
+      }
       Execute(request);
     }
   }
@@ -292,6 +364,10 @@ class Driver {
   std::deque<Request> queue_;
   std::vector<std::thread> workers_;
   bool stopping_{false};
+  std::mutex turnover_mutex_;
+  std::optional<p3_diagnostic::Turnover> turnover_;
+  std::atomic<bool> stop_timer_{false};
+  std::thread timer_;
 };
 
 }  // namespace
@@ -299,18 +375,40 @@ class Driver {
 // NOLINTNEXTLINE
 auto main(int argc, char **argv) -> int {
   try {
-    if (argc != 2) {
-      throw std::runtime_error("usage: storage-e2e-driver WORKERS (1..8); T0A1 commands on stdin");
+    if (argc != 2 && argc != 3) {
+      throw std::runtime_error("usage: storage-e2e-driver WORKERS (1..8) [P3_DIAGNOSTIC_PATH]");
     }
     const auto workers = Number(argv[1]);
     if (workers == 0 || workers > 8) {
       throw std::runtime_error("driver requires 1..8 workers");
     }
     std::cout.exceptions(std::ios::badbit | std::ios::failbit);
-    Driver driver(workers);
+    // Owned exclusively by this process; the OS closes it after the drive
+    // and its timer stop. Never open or query anything on the trigger path.
+    const auto diagnostic_fd = argc >= 3 ? ::open(argv[2], O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600) : -1;
+    if (argc >= 3 && diagnostic_fd < 0) {
+      throw std::runtime_error("cannot preopen P3 diagnostic output");
+    }
+    bustub::P3DiagnosticSelection *selection = nullptr;
+    if (argc == 3) {
+      const auto *path = std::getenv("BUSTUB_P3_DIAGNOSTIC_SELECTION");
+      const int fd = path == nullptr ? -1 : ::open(path, O_RDWR | O_CLOEXEC);
+      if (fd < 0) {
+        throw std::runtime_error("cannot open P3 diagnostic selection");
+      }
+      void *mapping = ::mmap(nullptr, sizeof(*selection), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+      ::close(fd);
+      if (mapping == MAP_FAILED) {
+        throw std::runtime_error("cannot map P3 diagnostic selection");
+      }
+      selection = static_cast<bustub::P3DiagnosticSelection *>(mapping);
+    }
+    Driver driver(workers, diagnostic_fd, selection);
     std::string line;
     while (std::getline(std::cin, line)) {
-      driver.Submit(Parse(line));
+      if (!driver.Diagnostic(line)) {
+        driver.Submit(Parse(line));
+      }
     }
     if (!std::cin.eof()) {
       throw std::runtime_error("bridge input failed");

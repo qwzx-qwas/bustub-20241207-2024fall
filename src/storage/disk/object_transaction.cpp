@@ -32,14 +32,29 @@ auto End(uint64_t offset, uint64_t size) -> uint64_t {
   return offset + size;
 }
 auto Transient(const std::exception_ptr &error) -> bool {
+  if (!error) return false;
   try {
     std::rethrow_exception(error);
   } catch (const ObjectIOBusy &) {
+    return true;
+  } catch (const MetadataCommitBusy &) {
     return true;
   } catch (const AllocationError &e) {
     return e.Code() == AllocationErrorCode::Busy;
   } catch (const ObjectReferenceError &e) {
     return e.Code() == ObjectReferenceErrorCode::Busy;
+  } catch (...) {
+    return false;
+  }
+}
+auto IsSpaceUnavailable(const std::exception_ptr &error) -> bool {
+  if (!error) return false;
+  try {
+    std::rethrow_exception(error);
+  } catch (const AllocationError &e) {
+    return e.Code() == AllocationErrorCode::NoSpace;
+  } catch (const MetadataError &e) {
+    return e.Code() == MetadataErrorCode::ResourceUnavailable && e.IsTransientSpace();
   } catch (...) {
     return false;
   }
@@ -53,7 +68,7 @@ struct ObjectTransactionData {
       budget_->bytes_[progress_] -= charge_;
     }
   }
-  void Finish(JournalResult result) {
+  void Finish(JournalResult result, ObjectTransactionDisposition disposition) {
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto &op : input_.objects_) {
       op.source_.reset();  // Release frame permission before publishing completion.
@@ -64,6 +79,9 @@ struct ObjectTransactionData {
     input_.controls_.clear();
     for (auto &change : changes_) std::vector<uint32_t>().swap(change.checksums_);
     memory_.Reset();
+    wake_ = {};
+    waiting_metadata_.store(false);
+    disposition_ = disposition;
     result_ = std::move(result);
     done_.notify_all();
   }
@@ -74,11 +92,16 @@ struct ObjectTransactionData {
   mutable std::mutex mutex_;
   std::condition_variable done_;
   std::optional<JournalResult> result_;
+  ObjectTransactionDisposition disposition_{ObjectTransactionDisposition::Failed};
   std::shared_ptr<RequestBudget> budget_;
   uint64_t charge_{0};
   ResourceCharge memory_;
   bool progress_{false};
+  std::atomic<bool> cancelled_{false};
+  std::atomic<bool> waiting_metadata_{false};
+  std::function<void()> wake_;
   ObjectTransaction input_;
+  std::vector<ObjectKey> conflict_keys_;  // Immutable after queue admission.
   Step step_{Step::Pending};  // Written only by the coordinator.
   std::optional<ObjectMappingSnapshot> view_;
   std::vector<ObjectChange> changes_;
@@ -99,12 +122,31 @@ auto ObjectTransactionTicket::WaitFor(std::chrono::milliseconds timeout) const -
   std::unique_lock<std::mutex> lock(data_->mutex_);
   return data_->done_.wait_for(lock, timeout, [&] { return data_->result_.has_value(); });
 }
+void ObjectTransactionTicket::Cancel() const {
+  data_->cancelled_.store(true);
+  std::function<void()> wake;
+  {
+    std::lock_guard<std::mutex> lock(data_->mutex_);
+    wake = data_->wake_;
+  }
+  if (wake) wake();
+}
 auto ObjectTransactionTicket::Result() const -> JournalResult {
   std::lock_guard<std::mutex> lock(data_->mutex_);
   if (!data_->result_) {
     throw std::logic_error("object transaction is not complete");
   }
   return *data_->result_;
+}
+auto ObjectTransactionTicket::Disposition() const -> ObjectTransactionDisposition {
+  std::lock_guard<std::mutex> lock(data_->mutex_);
+  if (!data_->result_) {
+    throw std::logic_error("object transaction is not complete");
+  }
+  return data_->disposition_;
+}
+auto ObjectTransactionTicket::WaitingForMetadataAdmission() const -> bool {
+  return data_->waiting_metadata_.load();
 }
 
 struct ObjectTransactionPipeline::Impl {
@@ -114,6 +156,7 @@ struct ObjectTransactionPipeline::Impl {
     std::list<std::shared_ptr<ObjectTransactionData>> pending_;
     std::shared_ptr<ObjectTransactionData> commit_;
     bool deferred_notified_{true};
+    bool store_requested_{false};
     bool accepting_{true}, coordinator_done_{false}, notified_{false};
     std::exception_ptr error_;
     void Notify() {
@@ -232,9 +275,13 @@ struct ObjectTransactionPipeline::Impl {
     if (!memory_->Reserve(ram, progress)) return {IOAdmission::Full, std::nullopt};
     ResourceCharge memory(memory_, ram, progress);
     auto task = std::make_shared<ObjectTransactionData>();
+    task->conflict_keys_.reserve(count);
+    for (const auto &op : input.objects_) task->conflict_keys_.push_back(op.object_);
+    for (const auto &op : input.controls_) task->conflict_keys_.push_back(op.owner_);
     task->memory_ = std::move(memory);
     task->charge_ = charge;
     task->progress_ = progress;
+    task->wake_ = Notify();
     std::lock_guard<std::mutex> lock(state_->mutex_);
     if (!state_->accepting_ || state_->error_) {
       return {IOAdmission::Stopped, std::nullopt};
@@ -262,15 +309,10 @@ struct ObjectTransactionPipeline::Impl {
   }
   static auto Conflicts(const ObjectTransactionData &a, const ObjectTransactionData &b) -> bool {
     auto touches = [&](ObjectKey key) {
-      return std::any_of(b.input_.objects_.begin(), b.input_.objects_.end(),
-                         [&](const auto &op) { return Same(key, op.object_); }) ||
-             std::any_of(b.input_.controls_.begin(), b.input_.controls_.end(),
-                         [&](const auto &op) { return Same(key, op.owner_); });
+      return std::any_of(b.conflict_keys_.begin(), b.conflict_keys_.end(),
+                         [&](ObjectKey other) { return Same(key, other); });
     };
-    return std::any_of(a.input_.objects_.begin(), a.input_.objects_.end(),
-                       [&](const auto &op) { return touches(op.object_); }) ||
-           std::any_of(a.input_.controls_.begin(), a.input_.controls_.end(),
-                       [&](const auto &op) { return touches(op.owner_); });
+    return std::any_of(a.conflict_keys_.begin(), a.conflict_keys_.end(), touches);
   }
   void Plan(ObjectTransactionData &task) {
     task.view_.emplace(mapping_.Read());
@@ -322,7 +364,18 @@ struct ObjectTransactionPipeline::Impl {
     // Select using assembled byte ranges, never SQL's changed-field count.
     uint64_t pending_bytes = 0;
     size_t pending_tasks = 0;
+    bool needs_deferred = false;
     if (options_.deferred_max_bytes_ != 0) {
+      for (size_t i = 0; i < task.changes_.size(); ++i) {
+        const auto &op = task.input_.objects_[i];
+        if (!op.common_only_ && (op.operation_ == ObjectOperation::Write || op.operation_ == ObjectOperation::Append) &&
+            task.changes_[i].length_ <= options_.deferred_max_bytes_) {
+          needs_deferred = true;
+          break;
+        }
+      }
+    }
+    if (needs_deferred) {
       const auto pending = ObjectMappingAccess::Pending(*task.view_, options_.deferred_pending_tasks_ + 1);
       pending_tasks = pending.size();
       for (const auto &p : pending) pending_bytes += p.payload_.ref_.bytes_ - 4;
@@ -404,14 +457,14 @@ struct ObjectTransactionPipeline::Impl {
     }
     return complete;
   }
-  void Fail(ObjectTransactionData &task, std::exception_ptr error) {
+  void Fail(ObjectTransactionData &task, std::exception_ptr error, ObjectTransactionDisposition disposition) {
     // Read owners keep their own physical protection through actual completion;
     // a failed preparation has not submitted a data write or metadata commit.
     task.reads_.clear();
     task.write_ = {};
     task.view_.reset();
     task.bytes_.clear();
-    task.Finish({JournalOutcome::NotCommitted, 0, 0, std::move(error)});
+    task.Finish({JournalOutcome::NotCommitted, 0, 0, std::move(error)}, disposition);
     task.step_ = Step::Done;
   }
   void Drive() {
@@ -437,7 +490,14 @@ struct ObjectTransactionPipeline::Impl {
           }
           if (task.step_ == Step::Pending) {
             if (closing) {
-              throw MetadataError(MetadataErrorCode::NotReady, "closed before object execution");
+              Fail(task,
+                   std::make_exception_ptr(MetadataError(MetadataErrorCode::NotReady, "closed before object execution")),
+                   ObjectTransactionDisposition::Yielded);
+              continue;
+            }
+            if (task.cancelled_.load()) {
+              Fail(task, std::make_exception_ptr(ObjectRetryCancelled()), ObjectTransactionDisposition::Yielded);
+              continue;
             }
             bool blocked = false;
             for (auto prior = live.begin(); prior != it; ++prior) {
@@ -478,6 +538,7 @@ struct ObjectTransactionPipeline::Impl {
           if (task.step_ == Step::Ready) {
             std::lock_guard<std::mutex> lock(state_->mutex_);
             if (!state_->commit_) {
+              task.waiting_metadata_.store(false);
               state_->commit_ = *it;  // Metadata role has accepted ownership.
               task.step_ = Step::Committing;
               state_->changed_.notify_all();
@@ -485,11 +546,29 @@ struct ObjectTransactionPipeline::Impl {
           }
         } catch (...) {
           const auto error = std::current_exception();
-          if (Transient(error) && !closing && task.step_ != Step::Writing) {
+          const bool transient = Transient(error);
+          if (transient && !closing && task.step_ != Step::Writing) {
+            task.reads_.clear();
+            task.view_.reset();
+            task.changes_.clear();
+            task.bytes_.clear();
+            task.payloads_.clear();
+            task.read_done_.clear();
+            task.assembled_.clear();
+            task.step_ = Step::Pending;
+            if (task.cancelled_.load()) {
+              Fail(task, std::make_exception_ptr(ObjectRetryCancelled()), ObjectTransactionDisposition::Yielded);
+              continue;
+            }
+            task.waiting_metadata_.store(true);
             retry_admission = true;
             continue;  // No failed submitted IO is retried; only pre-IO admission.
           }
-          Fail(task, error);
+          const auto disposition = transient ? ObjectTransactionDisposition::Yielded
+                                             : (IsSpaceUnavailable(error)
+                                                    ? ObjectTransactionDisposition::SpaceUnavailable
+                                                    : ObjectTransactionDisposition::Failed);
+          Fail(task, error, disposition);
         }
       }
       live.remove_if([](const auto &task) { return task->step_ == Step::Done; });
@@ -521,6 +600,7 @@ struct ObjectTransactionPipeline::Impl {
       if (task) {
         ProgressWork progress(task->progress_);
         JournalResult result{JournalOutcome::NotCommitted, 0, 0, nullptr};
+        ObjectTransactionDisposition disposition = ObjectTransactionDisposition::Failed;
         try {
           if (!task->write_.durable_) {
             throw std::logic_error("metadata commit requires completed data dependencies");
@@ -539,16 +619,27 @@ struct ObjectTransactionPipeline::Impl {
                     count += c.extents_.size();
                     bytes += c.length_;
                   }
-                if (count > options_.deferred_pending_tasks_ || bytes > options_.deferred_pending_bytes_)
+                if (count > options_.deferred_pending_tasks_ || bytes > options_.deferred_pending_bytes_) {
+                  disposition = ObjectTransactionDisposition::Yielded;
                   throw MetadataError(MetadataErrorCode::ResourceUnavailable, "Deferred backlog admission exceeded");
+                }
               }
               result = ObjectMappingAccess::Apply(mapping_, base, task->changes_,
                                                   task->write_.reservation_ ? &*task->write_.reservation_ : nullptr,
                                                   task->input_.controls_, task->payloads_);
+              disposition = result.outcome_ == JournalOutcome::Durable
+                                ? ObjectTransactionDisposition::Durable
+                                : (result.outcome_ == JournalOutcome::Indeterminate
+                                       ? ObjectTransactionDisposition::Indeterminate
+                                       : ObjectTransactionDisposition::Failed);
               break;
             } catch (const MetadataViewConflict &) {
               // Rebuild mapping/allocation mutations, rechecking every object
               // version. Never repeat data IO or retry an uncertain commit.
+              if (task->cancelled_.load()) {
+                disposition = ObjectTransactionDisposition::Yielded;
+                throw ObjectRetryCancelled();
+              }
               std::this_thread::sleep_for(options_.retry_interval_);
             } catch (const MetadataCommitBusy &) {
               // The checkpoint/another holder has not admitted this metadata
@@ -558,6 +649,15 @@ struct ObjectTransactionPipeline::Impl {
               // Close also stops periodic maintenance before draining it. Help
               // the existing B writer make one bounded batch of progress here,
               // without moving periodic GC/checkpoint into the commit role.
+              struct MetadataWaitGuard {
+                std::atomic<bool> &flag_;
+                explicit MetadataWaitGuard(std::atomic<bool> &flag) : flag_(flag) { flag_.store(true); }
+                ~MetadataWaitGuard() { flag_.store(false); }
+              } wait_guard(task->waiting_metadata_);
+              if (task->cancelled_.load()) {
+                disposition = ObjectTransactionDisposition::Yielded;
+                throw ObjectRetryCancelled();
+              }
               if (options_.metadata_writeback_pages_ != 0) {
                 try {
                   ObjectMappingAccess::MaintainMetadata(mapping_, options_.metadata_writeback_pages_, false);
@@ -570,9 +670,17 @@ struct ObjectTransactionPipeline::Impl {
               }
               std::unique_lock lock(state_->mutex_);
               if (state_->error_) std::rethrow_exception(state_->error_);
-              if (!state_->accepting_)
+              if (!state_->accepting_) {
+                disposition = ObjectTransactionDisposition::Yielded;
                 throw MetadataError(MetadataErrorCode::NotReady, "object transaction closed before metadata admission");
-              state_->changed_.wait_for(lock, options_.retry_interval_);
+              }
+              if (task->cancelled_.load()) {
+                disposition = ObjectTransactionDisposition::Yielded;
+                throw ObjectRetryCancelled();
+              }
+              state_->changed_.wait_for(lock, options_.retry_interval_, [&] {
+                return !state_->accepting_ || state_->error_ || task->cancelled_.load();
+              });
             }
           }
           if (result.outcome_ != JournalOutcome::Durable) {
@@ -580,11 +688,15 @@ struct ObjectTransactionPipeline::Impl {
           }
         } catch (...) {
           result.error_ = std::current_exception();
+          if (disposition != ObjectTransactionDisposition::Yielded) {
+            disposition = IsSpaceUnavailable(result.error_) ? ObjectTransactionDisposition::SpaceUnavailable
+                                                            : ObjectTransactionDisposition::Failed;
+          }
         }
         // The allocator retains uncertainty internally. A successful reservation
         // no longer needs its temporary ticket; result observers hold no IO slots.
         task->write_ = {};
-        task->Finish(std::move(result));
+        task->Finish(std::move(result), disposition);
         {
           std::lock_guard<std::mutex> lock(state_->mutex_);
           state_->deferred_notified_ = true;
@@ -603,6 +715,11 @@ struct ObjectTransactionPipeline::Impl {
     store_idle_.wait(lock, [&] { return !store_running_; });
     if (stop) store_stopped_ = true;
     store_step_ = std::move(step);
+    if (store_step_) {
+      std::lock_guard state_lock(state_->mutex_);
+      state_->store_requested_ = true;
+      state_->changed_.notify_all();
+    }
   }
   void StoreRound() {
     std::function<void()> step;
@@ -695,8 +812,11 @@ struct ObjectTransactionPipeline::Impl {
     for (;;) {
       {
         std::unique_lock<std::mutex> lock(state_->mutex_);
-        if (state_->changed_.wait_for(lock, options_.gc_interval_, [&] { return !state_->accepting_ || state_->error_; }))
-          return;
+        state_->changed_.wait_for(lock, options_.gc_interval_, [&] {
+          return !state_->accepting_ || state_->error_ || state_->store_requested_;
+        });
+        if (!state_->accepting_ || state_->error_) return;
+        state_->store_requested_ = false;
       }
       if (options_.metadata_writeback_pages_ != 0) {
         const bool checkpoint = options_.metadata_checkpoint_rounds_ != 0 &&
@@ -706,6 +826,8 @@ struct ObjectTransactionPipeline::Impl {
           if (checkpoint) metadata_rounds = 0;
         } catch (const MetadataCommitBusy &) {
           // Keep the checkpoint due. Optional work still gets a bounded turn.
+          reclaim = {};
+          group_end = next;
         } catch (...) {
           RecordError(std::current_exception());
           return;
@@ -744,6 +866,8 @@ struct ObjectTransactionPipeline::Impl {
           std::rethrow_exception(result.commit_->error_);
       } catch (const MetadataCommitBusy &) {
         // The durable candidate remains discoverable on the next sweep.
+        reclaim = {};
+        group_end = next;
       } catch (const MetadataError &e) {
         if (e.Code() != MetadataErrorCode::Conflict) RecordError(std::current_exception());
       } catch (const ObjectReferenceError &e) {

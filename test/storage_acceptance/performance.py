@@ -165,6 +165,8 @@ def p3(adapter, root, config, control, cluster):
                 begin_python = time.monotonic_ns()
                 before = cluster.storage_usage()
                 done = 0
+                if config.get("p3_diagnostics", False):
+                    adapter.driver.p3_mark(b"ACTIVE")
                 try:
                     for _ in range(len(rows) // 20):
                         generated_round, operations = next(groups)
@@ -178,6 +180,9 @@ def p3(adapter, root, config, control, cluster):
                             total += 1
                 except (LogicalFailure, TimeoutError) as error:
                     incomplete = str(error)
+                finally:
+                    if config.get("p3_diagnostics", False):
+                        adapter.driver.p3_mark(b"IDLE")
                 end_python = time.monotonic_ns()
                 end = begin + end_python - begin_python
                 bases = []

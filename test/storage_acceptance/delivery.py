@@ -21,6 +21,7 @@ class PerformanceIO:
     def __init__(self, adapter, root, config, control):
         self.base, self.driver, self.root, self.control = adapter, adapter.driver, root, control
         self.request_seconds = config["request_seconds"]
+        self._p3_diagnostics = config.get("p3_diagnostics", False)
         self.stage_deadline = control.deadline
         self.stage_name = "startup"
         self.pending = {}
@@ -120,6 +121,15 @@ class PerformanceIO:
         finally:
             observed = time.monotonic_ns()
             until = min(observed, int(deadline * 1e9)) if outcome == "UNCONFIRMED" else observed
+            if self._p3_diagnostics and outcome == "SUCCESS" and intent and self.stage_name == "turnover":
+                # A retry may have replayed a retained outcome with the same
+                # committed entry. Its server attempt cannot be named exactly.
+                node = response["node_id"] if attempts == 1 else 0
+                index = response["committed_index"] if attempts == 1 else 0
+                term = response["committed_term"] if attempts == 1 else 0
+                correlation = response["correlation"]
+                self.driver.p3_mark(
+                    f"CONFIRM\t{intent.request_id}\t{observed - start}\t{correlation}\t{node}\t{index}\t{term}".encode("ascii"))
             self.emit({**record, "event": "end", "outcome": outcome, "attempts": attempts,
                        "observed_until_python_ns": until, "recorded_python_ns": observed,
                        "elapsed_ns": max(0, until - start), "censored": outcome == "UNCONFIRMED",

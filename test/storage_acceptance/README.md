@@ -475,3 +475,45 @@ P3 关联慢请求/应用边界、B loads/evictions 增量、CPU 栈及等待栈
 P4 针对当前生产恢复链拆解：NodeStorage 恢复 B/Journal 与对象组件 → Raft Store 的目录/日志打开 → A 本地 checkpoint 或空工作空间 → Raft 构造阶段逐条 Apply 已提交日志 → 开放监听并补远端后缀。入口在 `DistributedNode::Initialize/Start`、`NodeStorage::Begin`、`OpenLocalCheckpoint`、`RecoverRaftPersistentState`、`RaftNode` 构造函数。采样帮助定位热点，不自动产生每个阶段精确耗时；约 28 秒“首次状态”包含轮询间隙。没有在未确认根因前修改恢复顺序或把业务服务提前开放。
 
 代码上已确认的定位候选：`LogStore::ProbeObjects()` 与随后的 `OpenObjects()` 都构造 `ObjectLogStore`，构造过程扫描片段、读取/校验正文并重建位置索引；这是重复工作候选，需测量其占比及复用条件，不能删掉恢复边界验证。`RaftNode` 构造时按 `(LastApplied, commit_index]` 同步重放；本次 P4 停机边界约 321，而 A checkpoint 触发阈值为 10000，需特别观察空工作空间重放建表/加载日志的成本。已有 Data 页面不能绕过一致恢复入口直接作为完整业务状态使用。这里记录代码事实与待测假设，未据此修改生产。
+
+### P3 bounded diagnostic qualification (opt-in)
+
+`run.py P3 --role qualification --p3-diagnostics` preserves the original workload,
+512-image metadata limit and turnover budget. Without this flag, the new native
+observer, shared selector and node exports are not enabled. No injection is linked
+into `bustub-node`; `smoke_fatal_pwrite.cpp` is loaded only by the explicit smoke.
+Use the same freshly built `bustub-node`/bridge for that smoke and qualification.
+
+- `nodes/node-N/first_fatal.json`: one immutable runtime first-fatal record per node,
+  captured in the existing fatal handler. The main loop exports it once without
+  holding the node mutex, normally on its next 100 ms poll and once before Stop.
+  A kill/crash before that poll can lose the export. Shutdown-only failures and
+  storage-STATUS query errors do not consume the runtime quota. Generic coroutine
+  or worker failures have an observation boundary, not an invented producer/index.
+- Image-admission exceptions carry their own origin/admission/live-limit evidence.
+  Ownership counts retain the original powers-of-two sampling; unsampled fields
+  are null, never copied from neighboring pressure logs. Counts are frame/body
+  ownership categories, not numbers of reader views.
+- `p3_turnover_diagnostic.jsonl` selects at most 4 normal, 8 recent slow and 1
+  unconfirmed logical write. `p3_selection.bin` publishes those identities once;
+  node `performance_diagnostic.json` files only attach evidence for those same
+  identities. Confirmed samples require the actual winning node/index/entry-term
+  and unique client/request match. Retries, evictions and ambiguous matches are
+  unknown rather than mapped to a different attempt. Unconfirmed requests lack
+  that witness. Only the selected in-flight identity may also expose a matching
+  node's current `scope=logical_write` state and observation time, never a winning
+  RPC attempt or an inferred commit milestone.
+- SQL preparation, the actual local Append API, and state-machine Apply API
+  begin/end are directly timed. Append intervals identify their real batch range
+  and are not per-entry fsync costs. Mixed-term batches, evicted or repeated calls
+  remain unknown; an incomplete call has null end. `proposed_seen_ns`, durable,
+  commit, Apply and publication watermarks are first owner observations, not
+  exact I/O/quorum phase times. Co-observed milestones do not imply zero latency.
+  Exact quorum wait, writeback backlog and actual network send time are unknown.
+- Fixed capacities are initialized at startup. Native exports use one write;
+  `*_DIAGNOSTIC_EXPORT_FAILED` in node/driver stderr means missing evidence, not
+  a new runtime failure. Missing marks also invalidate diagnostic completeness.
+- The existing resource monitor records `two_fatal_tail.json` after two node
+  records and requests diagnostic-only cleanup after 80 seconds. The ordinary
+  request/turnover/outer limits or an earlier runner failure can end it sooner.
+  A diagnostic stop is not a successful full P3/business qualification.

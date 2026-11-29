@@ -6,6 +6,8 @@ namespace bustub {
 class ObjectSnapshotStore {
  public:
   explicit ObjectSnapshotStore(std::shared_ptr<RaftObjectStorage> storage);
+  void EnterDraining();
+  void LeaveDraining();
   auto Latest() const -> std::optional<RaftSnapshot>;
   auto Oldest() const -> std::optional<RaftSnapshot>;
   void RetainOnlyLatest();

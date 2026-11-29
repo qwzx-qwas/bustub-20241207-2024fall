@@ -28,10 +28,15 @@ class EnvironmentLimit(RuntimeError):
     pass
 
 
+class DiagnosticStop(RuntimeError):
+    pass
+
+
 class Control:
     def __init__(self, seconds):
         self.deadline = time.monotonic() + seconds
         self.failure = None
+        self.diagnostic_stop_at = None
         self._lock = threading.Lock()
 
     def fail(self, reason):
@@ -40,6 +45,8 @@ class Control:
                 self.failure = reason
 
     def check(self, deadline=None):
+        if self.diagnostic_stop_at is not None and time.monotonic() >= self.diagnostic_stop_at:
+            raise DiagnosticStop("two runtime first fatals captured; 80-second diagnostic tail completed")
         if self.failure:
             raise EnvironmentLimit(self.failure)
         if time.monotonic() >= min(self.deadline, deadline or self.deadline):
@@ -47,7 +54,7 @@ class Control:
 
 
 class Driver:
-    def __init__(self, binary, root, control):
+    def __init__(self, binary, root, control, *, p3_diagnostic=False):
         self.control = control
         self._stderr = (root / "driver.stderr").open("xb")
         self._inputs = (root / "inputs.jsonl").open("x", encoding="utf-8", buffering=1)
@@ -60,11 +67,18 @@ class Driver:
         self._history_attempts = 0
         self._broken = None
         self._closing = False
+        self._p3_diagnostic = p3_diagnostic
+        self._p3_marks_failed = False
         self._reader = threading.Thread(target=self._read, name="bridge-reader", daemon=True)
         self.process = None
         try:
-            self.process = subprocess.Popen([str(binary), "8"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                            stderr=self._stderr, bufsize=0)
+            command = [str(binary), "8"]
+            env = None
+            if p3_diagnostic:
+                command.append(str(root / "p3_turnover_diagnostic.jsonl"))
+                env = {**os.environ, "BUSTUB_P3_DIAGNOSTIC_SELECTION": str(root / "p3_selection.bin")}
+            self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                            stderr=self._stderr, bufsize=0, env=env)
             # Keep stdin unbuffered for the nonblocking writes below. Buffer
             # stdout reads so readline does not issue a syscall for each byte;
             # a complete line is delivered without waiting to fill the buffer.
@@ -107,6 +121,17 @@ class Driver:
                 for future in self._pending.values():
                     future.set_exception(RuntimeError(self._broken or "driver stopped with requests in flight"))
                 self._pending.clear()
+
+    def p3_mark(self, mark):
+        # Under PIPE_BUF and serialized with normal writes, so this write is
+        # all-or-nothing. Do not block or replace an outcome with an observe
+        # failure. If a mark is lost, the resulting incident is invalid.
+        if self._p3_diagnostic and not self._p3_marks_failed:
+            with self._send_lock:
+                try:
+                    os.write(self.process.stdin.fileno(), b"P3\t" + mark + b"\n")
+                except OSError:
+                    self._p3_marks_failed = True
 
     def send(self, kind, endpoint, client_id, request_id, sql, metadata, *, timeout_ms=6000,
              deadline=None, cutoff_ns=0):
@@ -187,8 +212,11 @@ class Driver:
         self._inputs.close()
         self._events.close()
         self._stderr.close()
-        return {"exit_code": self.process.returncode, "history_error": self._broken,
-                "reader_stopped": not self._reader.is_alive()}
+        result = {"exit_code": self.process.returncode, "history_error": self._broken,
+                  "reader_stopped": not self._reader.is_alive()}
+        if self._p3_diagnostic:
+            result["p3_diagnostic_marks_complete"] = not self._p3_marks_failed
+        return result
 
 
 class Cluster:
@@ -208,9 +236,16 @@ class Cluster:
         command = ["bash", str(script), str(build), str(self.port_base), str(root / "nodes"),
                    str(config["buffer_pages"]), str(config["snapshot_threshold"]),
                    "1" if config.get("proxies") else "0", str(provision)]
+        env = None
+        if config.get("p3_diagnostics", False):
+            selection = root / "p3_selection.bin"
+            with selection.open("xb") as output:
+                output.truncate(4096)
+            env = {**os.environ, "BUSTUB_FATAL_DIAGNOSTICS": "1", "BUSTUB_P3_PERFORMANCE_CLIENT": "100",
+                   "BUSTUB_P3_DIAGNOSTIC_SELECTION": str(selection)}
         try:
             self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                            stderr=self._log, start_new_session=True, bufsize=0)
+                                            stderr=self._log, start_new_session=True, bufsize=0, env=env)
         except Exception:
             self._log.close()
             self._timeline.close()
@@ -415,12 +450,14 @@ def allocated_bytes(root):
 
 
 class Monitor:
-    def __init__(self, run_root, artifact_root, cluster, driver_pid, control):
+    def __init__(self, run_root, artifact_root, cluster, driver_pid, control, *, p3_fatal_tail=False):
         self.root = run_root
         self.artifact_root = artifact_root
         self.cluster = cluster
         self.clients = [os.getpid(), driver_pid]
         self.control = control
+        self._p3_fatal_tail = p3_fatal_tail
+        self._fatals = {}
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="resource-sampler", daemon=True)
         self._thread.start()
@@ -430,6 +467,22 @@ class Monitor:
             with (self.root / "resources.jsonl").open("x", encoding="utf-8", buffering=1) as output:
                 while not self._stop.is_set():
                     started = time.monotonic_ns()
+                    if self._p3_fatal_tail and self.control.diagnostic_stop_at is None:
+                        for node in (1, 2, 3):
+                            path = self.root / "nodes" / f"node-{node}" / "first_fatal.json"
+                            if node not in self._fatals and path.exists() and path.stat().st_size:
+                                try:
+                                    record = json.loads(path.read_bytes())
+                                except json.JSONDecodeError:
+                                    continue  # An incomplete write is not a captured fatal.
+                                if record.get("node") == node and record.get("observation_boundary"):
+                                    self._fatals[node] = record
+                        if len(self._fatals) >= 2:
+                            self.control.diagnostic_stop_at = time.monotonic() + 80
+                            write_json(self.root / "two_fatal_tail.json",
+                                       {"observed_monotonic_ns": started, "tail_seconds": 80,
+                                        "stop_at_monotonic": self.control.diagnostic_stop_at,
+                                        "node_records": self._fatals})
                     nodes = self.cluster.samples()
                     clients = [proc_sample(pid) for pid in self.clients] + self.cluster.observer_samples()
                     memory = memory_sample()

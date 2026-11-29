@@ -12,7 +12,10 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <fcntl.h>
 #include <sys/eventfd.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -20,6 +23,7 @@
 #include <cerrno>
 #include <chrono>  // NOLINT(build/c++11)
 #include <cstring>
+#include <cstdlib>
 #include <iostream>
 #include <list>
 #include <set>
@@ -163,6 +167,33 @@ void DistributedNode::Initialize() {
   }
   std::sort(voters.begin(), voters.end());
   directory_->EnsureIdentity(config_.node_id_, config_.group_id_, voters);
+  const char *diagnostics = std::getenv("BUSTUB_FATAL_DIAGNOSTICS");
+  if (diagnostics && std::strcmp(diagnostics, "1") == 0) {
+    fatal_diagnostic_fd_ = open((config_.data_directory_ / "first_fatal.json").c_str(),
+                                O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fatal_diagnostic_fd_ < 0) throw std::runtime_error("cannot preopen first fatal diagnostic");
+  }
+  if (const char *client = std::getenv("BUSTUB_P3_PERFORMANCE_CLIENT")) {
+    char *end = nullptr;
+    errno = 0;
+    performance_diagnostic_client_ = std::strtoull(client, &end, 10);
+    if (errno || *end || performance_diagnostic_client_ == 0)
+      throw std::runtime_error("invalid P3 diagnostic client identity");
+    const char *selector = std::getenv("BUSTUB_P3_DIAGNOSTIC_SELECTION");
+    if (!selector) throw std::runtime_error("missing P3 diagnostic selection");
+    const auto selector_fd = open(selector, O_RDONLY | O_CLOEXEC);
+    const SocketGuard selector_guard(selector_fd);
+    struct stat selector_stat {};
+    if (selector_fd < 0 || fstat(selector_fd, &selector_stat) != 0 ||
+        selector_stat.st_size < static_cast<off_t>(sizeof(P3DiagnosticSelection)))
+      throw std::runtime_error("invalid P3 diagnostic selection file");
+    void *mapping = mmap(nullptr, sizeof(P3DiagnosticSelection), PROT_READ, MAP_SHARED, selector_fd, 0);
+    if (mapping == MAP_FAILED) throw std::runtime_error("cannot map P3 diagnostic selection");
+    performance_selection_ = static_cast<const P3DiagnosticSelection *>(mapping);
+    performance_diagnostic_fd_ = open((config_.data_directory_ / "performance_diagnostic.json").c_str(),
+                                     O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (performance_diagnostic_fd_ < 0) throw std::runtime_error("cannot preopen performance diagnostic");
+  }
   if (config_.object_storage_) {
     const auto &deployment = *config_.object_storage_;
     local_storage_ = std::make_shared<NodeStorage>(deployment.storage_);
@@ -210,12 +241,34 @@ void DistributedNode::Initialize() {
                      config_.object_storage_ ? config_.object_storage_->raft_.max_batch_bytes_ : 1024U * 1024U},
       transport_, std::move(recovered.stable_store_), std::move(recovered.log_store_), state_machine_,
       std::move(recovered.snapshot_store_));
+  if (performance_diagnostic_fd_ >= 0) raft_node_->EnableDiagnosticTimings();
 }
 
 DistributedNode::~DistributedNode() {
+  FlushFatalDiagnostic();
   Stop();
   raft_node_.reset();
   if (client_wake_fd_ >= 0) close(client_wake_fd_);
+  if (fatal_diagnostic_fd_ >= 0) close(fatal_diagnostic_fd_);
+  if (performance_diagnostic_fd_ >= 0) close(performance_diagnostic_fd_);
+  if (performance_selection_) munmap(const_cast<P3DiagnosticSelection *>(performance_selection_),
+                                     sizeof(P3DiagnosticSelection));
+}
+
+void DistributedNode::RecordFatal(const char *boundary, const std::exception *error) noexcept {
+  const auto snap = state_machine_->RaftSnapshotProgress();
+  const auto ckpt = state_machine_->CheckpointProgress();
+  first_fatal_.Record(fatal_diagnostic_fd_, config_.node_id_, raft_node_->CurrentTerm(), raft_node_->CommitIndex(),
+                      raft_node_->LastApplied(), raft_node_->PublishedAppliedIndex(), boundary, error,
+                      std::strcmp(boundary, "client_poll") == 0 ? "client_poll" : "unknown",
+                      SnapshotPhaseName(snap.phase_), snap.index_, SnapshotPhaseName(ckpt.phase_), ckpt.index_);
+}
+
+void DistributedNode::FlushFatalDiagnostic() noexcept {
+  if (first_fatal_.Flush(fatal_diagnostic_fd_) != 0) {
+    constexpr char failed[] = "FIRST_FATAL_DIAGNOSTIC_EXPORT_FAILED\n";
+    static_cast<void>(write(STDERR_FILENO, failed, sizeof(failed) - 1));
+  }
 }
 
 void DistributedNode::NotifyClients() {
@@ -238,6 +291,8 @@ void DistributedNode::Start() {
   client_listen_fd_ = OpenListener(&bound_client_endpoint_);
   try {
     transport_->Start([this](const RaftEnvelope &envelope) {
+      // Start may roll back transport threads before the node mutex is released.
+      if (!running_) return;
       std::lock_guard node_lock(mutex_);
       if (!running_ || fatal_error_ != nullptr) {
         return;
@@ -246,8 +301,12 @@ void DistributedNode::Start() {
         raft_node_->Receive(envelope.from_, envelope.message_);
         ReconcileActiveWrite();
         CompleteReadRounds();
+      } catch (const std::exception &error) {
+        fatal_error_ = std::current_exception();
+        RecordFatal("raft_receive_or_reconcile", &error);
       } catch (...) {
         fatal_error_ = std::current_exception();
+        RecordFatal("raft_receive_or_reconcile", nullptr);
       }
       state_changed_.notify_all();
       NotifyClients();
@@ -255,6 +314,10 @@ void DistributedNode::Start() {
     running_ = true;
     tick_thread_ = std::thread([this] { TickLoop(); });
     client_thread_ = std::thread([this] { ClientLoop(); });
+    if (storage_draining_) {
+      object_storage_->LeaveDraining();
+      storage_draining_ = false;
+    }
     if (object_storage_) {
       std::weak_ptr<RaftObjectStorage> owner = object_storage_;
       local_storage_->SetStoreMaintenance([owner] {
@@ -268,6 +331,7 @@ void DistributedNode::Start() {
     if (started) {
       Stop();
     } else {
+      transport_->Stop();
       close(client_listen_fd_);
       client_listen_fd_ = -1;
     }
@@ -290,13 +354,36 @@ void DistributedNode::Stop() {
     client_thread_.join();
   }
   transport_->Stop();
+  {
+    std::lock_guard lock(mutex_);
+    // External result owners must release executor permits before protocol drain.
+    for (auto &[id, active] : writes_) active->work_.reset();
+    writes_.clear();
+    clients_.clear();
+    control_work_.reset();
+    analysis_work_.reset();
+    table_writes_.clear();
+    catalog_writes_.clear();
+    write_bytes_ = 0;
+    read_rounds_.clear();
+    open_read_round_.reset();
+  }
   if (client_listen_fd_ >= 0) {
     close(client_listen_fd_);
     client_listen_fd_ = -1;
   }
+  // Client/result owners are gone before any protocol drain. Keep this outer
+  // storage drain active until Start; RaftNode::Drain adds only a nested owner.
+  if (object_storage_ && !storage_draining_) {
+    object_storage_->EnterDraining();
+    storage_draining_ = true;
+  }
   try {
-    raft_node_->Drain();
+    // Stop Store callbacks first: their accepted pre-Journal work now cancels,
+    // and no new cleanup IO is admitted. GarbageLoop's metadata writeback stays
+    // active to finish admitted foreground work. Then drain Raft, then local B.
     if (local_storage_) local_storage_->SetStoreMaintenance({});
+    raft_node_->Drain();
     state_machine_->DrainCheckpoint();
   } catch (...) {
     std::lock_guard lock(mutex_);
@@ -312,6 +399,7 @@ void DistributedNode::TickLoop() {
                             [&] { return !running_ || work_ready_.exchange(false); });
     if (!running_) break;
     if (fatal_error_ == nullptr) {
+      const char *boundary = "storage_background_error_observation";
       try {
         // Keep Raft's logical clock monotonic across Stop()/Start() on the same
         // production assembly. Wall-clock epochs restart; this counter does not.
@@ -324,13 +412,22 @@ void DistributedNode::TickLoop() {
           if (state.error_) std::rethrow_exception(state.error_);
           if (state.object_error_) std::rethrow_exception(state.object_error_);
         }
+        boundary = "raft_tick_coroutine_observation";
         raft_node_->Tick(logical_now_ms_);
+        boundary = "write_reconcile_observation";
         ReconcileActiveWrite();
+        boundary = "read_round_completion";
         CompleteReadRounds();
+        boundary = "read_round_start";
         StartReadRound();
+        boundary = "snapshot_or_checkpoint_observation";
         MaybeCreateSnapshot();
+      } catch (const std::exception &error) {
+        fatal_error_ = std::current_exception();
+        RecordFatal(boundary, &error);
       } catch (...) {
         fatal_error_ = std::current_exception();
+        RecordFatal(boundary, nullptr);
       }
     }
     state_changed_.notify_all();
@@ -423,10 +520,56 @@ void DistributedNode::ReleaseWrite(const std::shared_ptr<ActiveWrite> &active) {
   active->waiters_.clear();
 }
 
+auto DistributedNode::DumpPerformanceDiagnostic() -> bool {
+  if (performance_diagnostic_fd_ < 0) return true;
+  const auto snap = state_machine_->RaftSnapshotProgress();
+  const auto ckpt = state_machine_->CheckpointProgress();
+  return performance_diagnostic_.Dump(performance_diagnostic_fd_, config_.node_id_, *performance_selection_,
+                                      &raft_node_->DiagnosticTimings(), SnapshotPhaseName(snap.phase_), snap.index_,
+                                      SnapshotPhaseName(ckpt.phase_), ckpt.index_);
+}
+
+void DistributedNode::ObservePerformanceWrite(ActiveWrite &active) {
+  // P3 has one closed-loop write per client; attempts of a retried identity are
+  // observed on their actual nodes, never joined by positional index.
+  auto &sample = active.perf_;
+  // Acquire the completed first prepare before reading its earlier start.
+  sample.prepare_end_ = active.perf_first_prepare_end_.load(std::memory_order_acquire);
+  sample.prepare_start_ = active.perf_first_prepare_start_.load(std::memory_order_relaxed);
+  const auto now = NodePerformanceDiagnostic::Now();
+  if (active.proposal_index_ != 0) {
+    if (sample.index_ == 0) {
+      sample.index_ = active.proposal_index_;
+      sample.entry_term_ = active.proposal_term_;
+      sample.proposed_ = now;
+    }
+    if (!sample.durable_seen_ && raft_node_->LastLogIndex() >= sample.index_) sample.durable_seen_ = now;
+    if (!sample.commit_seen_ && raft_node_->CommitIndex() >= sample.index_) sample.commit_seen_ = now;
+    if (!sample.apply_seen_ && raft_node_->LastApplied() >= sample.index_) sample.apply_seen_ = now;
+    if (!sample.publish_seen_ && raft_node_->PublishedAppliedIndex() >= sample.index_) sample.publish_seen_ = now;
+    sample.stage_ = sample.publish_seen_ ? "published" : sample.apply_seen_ ? "apply_seen" :
+                    sample.commit_seen_ ? "commit_seen" : sample.durable_seen_ ? "durable_seen" : "proposal_accepted";
+  } else {
+    sample.stage_ = active.prepared_ ? "prepared" : active.work_ ? "sql_work_outstanding" : "awaiting_sql_work";
+  }
+  sample.sampled_ = now;
+  performance_diagnostic_.Observe(sample, raft_node_->SnapshotCaptured() ? "captured" :
+      raft_node_->SnapshotInProgress() ? "in_progress" : snapshot_draining_ ? "draining" : "none_observed");
+}
+
 void DistributedNode::FinishWrite(const std::shared_ptr<ActiveWrite> &active, ClientResponseStatus status,
                                   std::vector<std::byte> bytes) {
   ReleaseWrite(active);
   active->response_ = MakeResponse(active->request_id_, status, std::move(bytes));
+  if (active->perf_.accepted_) {
+    active->perf_.reply_ready_ = NodePerformanceDiagnostic::Now();
+    if (status == ClientResponseStatus::COMMITTED && active->perf_.index_ != 0) {
+      active->perf_.timings_ = raft_node_->DiagnosticTimings().CopyRecorded(
+          active->perf_.index_, active->perf_.entry_term_);
+    }
+    active->perf_.stage_ = "reply_ready";
+    performance_diagnostic_.Complete(active->perf_, status == ClientResponseStatus::COMMITTED);
+  }
   if (active->control_) {
     control_work_.reset();
   } else {
@@ -462,6 +605,7 @@ void DistributedNode::ReconcileActiveWrite() {
       FinishWrite(active, ClientResponseStatus::NOT_LEADER);
       continue;
     }
+    if (active->perf_.accepted_) ObservePerformanceWrite(*active);
     if (active->control_) {
       if (active->proposal_index_) {
         if (raft_node_->PublishedAppliedIndex() >= active->proposal_index_)
@@ -471,7 +615,7 @@ void DistributedNode::ReconcileActiveWrite() {
         continue;
       }
       if (!active->work_ && !active->prepared_) {
-        active->work_ = raft_node_->BusinessTasks().Submit(0, true, [state = state_machine_, active] {
+        active->work_ = raft_node_->BusinessTasks().Submit(0, false, [state = state_machine_, active] {
           const auto &control = *active->control_;
           auto [needed, observed] =
               state->InspectSessionControl(control.client_id_, control.acknowledged_through_, control.close_);
@@ -607,7 +751,7 @@ void DistributedNode::ReconcileActiveWrite() {
     if (active->proposal_index_ != 0) {
       if (raft_node_->PublishedAppliedIndex() >= active->proposal_index_) {
         if (active->plan_) ReleaseWrite(active);
-        active->work_ = raft_node_->BusinessTasks().Submit(0, true, [state = state_machine_, active] {
+        active->work_ = raft_node_->BusinessTasks().Submit(0, false, [state = state_machine_, active] {
           auto [disposition, bytes] = state->InspectRequest(active->client_id_, active->request_id_,
                                                             active->request_fingerprint_, active->window_);
           return WriteWork{WriteWork::Phase::RESULT, disposition, std::move(bytes), {}, false};
@@ -653,6 +797,11 @@ void DistributedNode::ReconcileActiveWrite() {
     } else if (AcquireWrite(active)) {
       active->work_ =
           raft_node_->BusinessTasks().Submit(0, false, [state = state_machine_, active, plan = active->plan_] {
+            const auto first_prepare = active->perf_.accepted_ &&
+                active->perf_first_prepare_start_.load(std::memory_order_relaxed) == 0;
+            if (first_prepare) {
+              active->perf_first_prepare_start_.store(NodePerformanceDiagnostic::Now(), std::memory_order_relaxed);
+            }
             auto batch = state->PrepareSql(*plan, active->client_id_, active->request_id_, active->request_fingerprint_,
                                            active->command_limit_);
             WriteWork result{WriteWork::Phase::PREPARE, RequestDisposition::NEW_REQUEST, {}, {}, !batch.has_value()};
@@ -661,6 +810,9 @@ void DistributedNode::ReconcileActiveWrite() {
               result.bytes_ = CommandBatchCodec::Encode(*batch);
               if (result.bytes_.size() > active->command_limit_)
                 throw SqlRequestError("prepared command exceeds request capacity");
+            }
+            if (first_prepare) {
+              active->perf_first_prepare_end_.store(NodePerformanceDiagnostic::Now(), std::memory_order_release);
             }
             return result;
           });
@@ -675,6 +827,7 @@ void DistributedNode::ReconcileActiveWrite() {
     for (size_t n = 0; n < ready.size(); ++n) {
       ready[n]->proposal_index_ = *first + n;
       ready[n]->prepared_.reset();
+      if (ready[n]->perf_.accepted_) ObservePerformanceWrite(*ready[n]);
     }
   }
 }
@@ -720,8 +873,13 @@ void DistributedNode::ClientLoop() {
           static_cast<short>(connection.socket_.HasOutput() ? POLLOUT : (!connection.request_ ? POLLIN : 0)), 0});
     const auto ready = poll(descriptors.data(), descriptors.size(), static_cast<int>(config_.tick_interval_ms_));
     if (ready < 0 && errno == EINTR) continue;
-    if (ready < 0) { std::lock_guard lock(mutex_); fatal_error_ =
-        std::make_exception_ptr(std::runtime_error("client poll failed")); break; }
+    if (ready < 0) {
+      std::lock_guard lock(mutex_);
+      const std::runtime_error error("client poll failed");
+      fatal_error_ = std::make_exception_ptr(error);
+      RecordFatal("client_poll", &error);
+      break;
+    }
     if (!running_) break;
     if (descriptors[1].revents & POLLIN) {
       uint64_t count;
@@ -781,7 +939,14 @@ void DistributedNode::ClientLoop() {
     // A write-only turn adds no read-maintenance lock acquisition.
     if (advance_reads) {
       std::lock_guard lock(mutex_);
-      try { StartReadRound(); } catch (...) { fatal_error_ = std::current_exception(); }
+      try { StartReadRound(); }
+      catch (const std::exception &error) {
+        fatal_error_ = std::current_exception();
+        RecordFatal("client_read_round_start", &error);
+      } catch (...) {
+        fatal_error_ = std::current_exception();
+        RecordFatal("client_read_round_start", nullptr);
+      }
     }
     if (descriptors[0].revents & POLLIN) {
       const auto fd = accept(client_listen_fd_, nullptr, nullptr);
@@ -811,6 +976,12 @@ auto DistributedNode::StepRequest(const ClientRequestV1 &request, RequestState &
     -> std::optional<ClientResponseV1> {
   if (auto status = std::get_if<ClientStatusRequestV1>(&request)) return HandleStatus(*status);
   std::lock_guard lock(mutex_);
+  if (const auto *read = std::get_if<ClientReadRequestV1>(&request);
+      read && !state.read_ && std::chrono::steady_clock::now() - state.start_ >=
+                                 std::chrono::milliseconds(config_.client_timeout_ms_)) {
+    state.round_.reset();
+    return MakeResponse(read->request_id_, ClientResponseStatus::TIMEOUT);
+  }
   auto response = std::visit([&](const auto &value) -> std::optional<ClientResponseV1> {
     using T = std::decay_t<decltype(value)>;
     if constexpr (std::is_same_v<T, ClientWriteRequestV1>) return StepWrite(value, state);
@@ -957,6 +1128,9 @@ auto DistributedNode::StepWrite(const ClientWriteRequestV1 &request, RequestStat
           mine->request_id_ = request.request_id_;
           mine->request_fingerprint_ = fingerprint;
           mine->sql_ = request.sql_;
+          if (performance_diagnostic_fd_ >= 0 && request.client_id_ == performance_diagnostic_client_) {
+            mine->perf_ = {request.client_id_, request.request_id_, NodePerformanceDiagnostic::Now()};
+          }
           mine->window_ = request.window_;
           mine->bytes_ = bytes;
           mine->command_limit_ = config_.max_write_command_bytes_;
@@ -969,8 +1143,14 @@ auto DistributedNode::StepWrite(const ClientWriteRequestV1 &request, RequestStat
         }
       }
     }
+  } catch (const std::exception &error) {
+    fatal_error_ = std::current_exception();
+    RecordFatal("client_write_reconcile_observation", &error);
+    state_changed_.notify_all();
+    return MakeResponse(request.request_id_, ClientResponseStatus::UNAVAILABLE);
   } catch (...) {
     fatal_error_ = std::current_exception();
+    RecordFatal("client_write_reconcile_observation", nullptr);
     state_changed_.notify_all();
     return MakeResponse(request.request_id_, ClientResponseStatus::UNAVAILABLE);
   }
@@ -1003,8 +1183,14 @@ auto DistributedNode::StepSession(const ClientSessionRequestV2 &request, std::sh
       control_work_ = mine;
       ReconcileActiveWrite();
     }
+  } catch (const std::exception &error) {
+    fatal_error_ = std::current_exception();
+    RecordFatal("client_session_reconcile_observation", &error);
+    state_changed_.notify_all();
+    return MakeResponse(request.request_id_, ClientResponseStatus::UNAVAILABLE);
   } catch (...) {
     fatal_error_ = std::current_exception();
+    RecordFatal("client_session_reconcile_observation", nullptr);
     state_changed_.notify_all();
     return MakeResponse(request.request_id_, ClientResponseStatus::UNAVAILABLE);
   }

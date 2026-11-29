@@ -3,6 +3,7 @@
 //===----------------------------------------------------------------------===//
 #pragma once
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -43,6 +44,7 @@ class PageStorage {
     return false;
   }
   virtual void Write(const std::vector<PageBuffer> &buffers) = 0;
+  virtual void Write(const std::vector<PageBuffer> &buffers, const std::atomic<bool> *cancelled) { Write(buffers); }
   virtual void Delete(page_id_t page) = 0;
   /** Explicit durable retirement, separate from cache/index Delete. File backends
    * cannot atomically publish the replacement link and a recoverable retirement. */
@@ -85,7 +87,8 @@ class ObjectPageCapture {
  * create a fresh space; Open only accepts its explicit persistent identity. */
 class ObjectPageStorage : public PageStorage {
  public:
-  static auto Create(std::shared_ptr<NodeStorage> storage, ObjectPageOptions options)
+  static auto Create(std::shared_ptr<NodeStorage> storage, ObjectPageOptions options,
+                     const std::atomic<bool> *cancelled = nullptr)
       -> std::shared_ptr<ObjectPageStorage>;
   static auto Open(std::shared_ptr<NodeStorage> storage, uint64_t space, ObjectPageOptions options)
       -> std::shared_ptr<ObjectPageStorage>;
@@ -94,19 +97,22 @@ class ObjectPageStorage : public PageStorage {
   static void RetireAbandoned(std::shared_ptr<NodeStorage> storage, ObjectPageOptions options,
                               const std::vector<uint64_t> &retained);
   auto Capture(uint64_t next_page, std::optional<std::vector<page_id_t>> pages) -> ObjectPageCapture;
-  static auto Clone(std::shared_ptr<NodeStorage> storage, const ObjectPageCapture &capture)
+  static auto Clone(std::shared_ptr<NodeStorage> storage, const ObjectPageCapture &capture,
+                    const std::atomic<bool> *cancelled = nullptr)
       -> std::shared_ptr<ObjectPageStorage>;
   /** Persist an immutable page-space boundary before publishing its manifest. */
-  void Seal(uint64_t next_page);
+  void Seal(uint64_t next_page, const std::atomic<bool> *cancelled = nullptr);
   auto SealedPageCount() const -> uint64_t;
   auto Space() const -> uint64_t;
   auto MemoryAlignment() const -> size_t override;
   auto MaxBatchPages() const -> size_t override;
   auto WriteDomain(page_id_t page) const -> uint64_t override;
   void EnsurePages(uint64_t count) override;
+  void EnsurePages(uint64_t count, const std::atomic<bool> *cancelled);
   void Read(const PageBuffer &buffer) override;
   auto Prefetch(const PageBuffer &buffer, std::function<void(std::exception_ptr)> complete) -> bool override;
   void Write(const std::vector<PageBuffer> &buffers) override;
+  void Write(const std::vector<PageBuffer> &buffers, const std::atomic<bool> *cancelled) override;
   void Delete(page_id_t page) override;
   auto SupportsRetirement() const -> bool override { return true; }
   void RetirePage(page_id_t page, page_id_t link, const std::array<char, BUSTUB_PAGE_SIZE> &replacement) override;

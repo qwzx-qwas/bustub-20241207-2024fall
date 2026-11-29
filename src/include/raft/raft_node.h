@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "common/task_executor.h"
+#include "raft/diagnostic_timings.h"
 #include "raft/log_store.h"
 #include "raft/snapshot_store.h"
 #include "raft/stable_store.h"
@@ -63,6 +64,9 @@ class RaftNode {
            std::unique_ptr<SnapshotStore> snapshot_store = nullptr);
 
   ~RaftNode();
+  // Startup-only opt in, before the protocol owner or transport starts.
+  void EnableDiagnosticTimings() { diagnostic_timings_ = std::make_unique<RaftDiagnosticTimings>(); }
+  auto DiagnosticTimings() const -> const RaftDiagnosticTimings & { return *diagnostic_timings_; }
 
   void Tick(uint64_t now_ms);
   void Receive(NodeId from, const RaftMessage &message);
@@ -106,6 +110,7 @@ class RaftNode {
 
  private:
   friend class RaftNodeTestPeer;
+  std::unique_ptr<RaftDiagnosticTimings> diagnostic_timings_;
   class Operation;
   template <typename F>
   auto Slow(F work, bool business = false);

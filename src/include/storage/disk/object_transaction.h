@@ -6,12 +6,17 @@
 #include <chrono>  // NOLINT(build/c++11)
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <vector>
 
 #include "storage/disk/io_executor.h"
 #include "storage/disk/object_mapping.h"
 
 namespace bustub {
+class ObjectRetryCancelled : public std::runtime_error {
+ public:
+  ObjectRetryCancelled() : std::runtime_error("object admission retry cancelled") {}
+};
 enum class ObjectOperation { Create, Write, Append, Resize, Remove, Unmap };
 /** Stable immutable source. Owner retains both memory and permission to read it
  * through Common publication. The caller must not mutate the bytes meanwhile. */
@@ -66,6 +71,7 @@ struct IntegrityScanStatus {
 };
 struct ObjectTransactionData;
 class ObjectTransactionPipeline;
+enum class ObjectTransactionDisposition { Durable, Yielded, SpaceUnavailable, Failed, Indeterminate };
 /** Accepted is an in-memory execution handoff, not durable success. A timeout
  * or dropped ticket never cancels submitted IO. Result uses JournalOutcome:
  * Durable means both recovery dependencies and publication are complete;
@@ -75,7 +81,13 @@ class ObjectTransactionTicket {
  public:
   void Wait() const;
   auto WaitFor(std::chrono::milliseconds timeout) const -> bool;
+  /** Cancel only before IO/metadata admission; never abandons an admitted write. */
+  void Cancel() const;
   auto Result() const -> JournalResult;
+  /** Single-source classification of terminal outcome produced by the pipeline. */
+  auto Disposition() const -> ObjectTransactionDisposition;
+  /** Read-only observation: true while the pipeline is blocked retrying pre-Journal admission. */
+  auto WaitingForMetadataAdmission() const -> bool;
 
  private:
   friend class ObjectTransactionPipeline;

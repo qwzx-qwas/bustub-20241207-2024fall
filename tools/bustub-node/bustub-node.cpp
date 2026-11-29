@@ -11,6 +11,7 @@
 #include <charconv>
 #include <chrono>  // NOLINT(build/c++11)
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include <map>
 #include <set>
@@ -170,13 +171,22 @@ auto main(int argc, char **argv) -> int {
     } else if (values.count("--storage-action")) {
       throw std::runtime_error("--storage-action requires --storage-config");
     }
+    bool performance_diagnostic_pending = std::getenv("BUSTUB_P3_PERFORMANCE_CLIENT") != nullptr;
     auto node = bustub::DistributedNode::Open(std::move(config));
     node->Start();
     std::cout << "bustub-node started raft=" << node->RaftEndpoint().ToString()
               << " client=" << node->ClientEndpoint().ToString() << std::endl;
     while (stop_requested == 0) {
+      if (performance_diagnostic_pending && node->DumpPerformanceDiagnostic()) {
+        performance_diagnostic_pending = false;
+      }
+      node->FlushFatalDiagnostic();
       std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
+    // Capture already happened at the runtime transition. Do not depend on Drain
+    // returning before the final export attempt.
+    node->FlushFatalDiagnostic();
+    node->DumpPerformanceDiagnostic();
     node->Stop();
     return 0;
   } catch (const std::exception &error) {

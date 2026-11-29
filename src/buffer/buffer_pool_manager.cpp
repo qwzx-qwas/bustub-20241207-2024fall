@@ -18,6 +18,8 @@
 #include <thread>
 #include "buffer_pool_internal.h"
 #include "common/exception.h"
+#include "storage/disk/object_io.h"
+#include "storage/disk/object_transaction.h"
 namespace bustub {
 namespace {
 std::atomic<uint64_t> next_short_identity{1};
@@ -669,9 +671,11 @@ void BufferPoolManager::ReclaimRetiredPages() {
   Call call(*state_);
   state_->storage_->ReclaimRetiredPages();
 }
-void BufferPoolState::Flush(const std::vector<std::pair<page_id_t, uint64_t>> &pages) {
+void BufferPoolState::Flush(const std::vector<std::pair<page_id_t, uint64_t>> &pages,
+                            const std::atomic<bool> *cancelled) {
   size_t cursor = 0;
   while (cursor < pages.size()) {
+    if (cancelled && cancelled->load()) throw ObjectRetryCancelled();
     std::vector<FrameHeader *> held;
     std::vector<PageBuffer> buffers;
     std::vector<std::unique_ptr<Slot>> slots;
@@ -744,7 +748,7 @@ void BufferPoolState::Flush(const std::vector<std::pair<page_id_t, uint64_t>> &p
         slots.push_back(std::move(slot));
       }
       if (!buffers.empty()) {
-        storage_->Write(buffers);
+        storage_->Write(buffers, cancelled);
       }
     } catch (...) {
       error = std::current_exception();
@@ -839,6 +843,12 @@ void BufferPoolManager::PrefetchPages(const std::vector<page_id_t> &pages) {
         state_->AbandonPrefetch(*f, task);
         break;
       }
+    } catch (const MetadataCommitBusy &) {
+      if (f) state_->AbandonPrefetch(*f, task);
+      break;
+    } catch (const ObjectIOBusy &) {
+      if (f) state_->AbandonPrefetch(*f, task);
+      break;
     } catch (const std::bad_alloc &) {
       if (f) {
         state_->AbandonPrefetch(*f, task);
@@ -880,7 +890,7 @@ void BufferPoolManager::FlushAllPages() {
   }
   state_->Flush(pages);
 }
-void BufferPoolManager::FlushDirtyPages(size_t limit) {
+void BufferPoolManager::FlushDirtyPages(size_t limit, const std::atomic<bool> *cancelled) {
   Call call(*state_);
   std::vector<std::pair<page_id_t, uint64_t>> pages;
   for (const auto &f : state_->frames_) {
@@ -890,7 +900,7 @@ void BufferPoolManager::FlushDirtyPages(size_t limit) {
       pages.emplace_back(f->page_, f->generation_);
     }
   }
-  state_->Flush(pages);
+  state_->Flush(pages, cancelled);
 }
 auto BufferPoolManager::CapturePages(const std::vector<page_id_t> &selected, size_t max_bytes) -> PageCapture {
   Call call(*state_);

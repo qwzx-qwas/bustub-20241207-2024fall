@@ -20,10 +20,31 @@ auto Words(std::initializer_list<uint64_t> words) -> std::vector<std::byte> {
   }
   return out.Take();
 }
+struct InFlightGuard {
+  std::atomic<size_t> &commits_;
+  std::atomic<size_t> &waits_;
+  bool waiting_{false};
+  InFlightGuard(std::atomic<size_t> &commits, std::atomic<size_t> &waits) : commits_(commits), waits_(waits) {
+    commits_.fetch_add(1);
+  }
+  void Observe(bool waiting) {
+    if (waiting == waiting_) return;
+    if (waiting)
+      waits_.fetch_add(1);
+    else
+      waits_.fetch_sub(1);
+    waiting_ = waiting;
+  }
+  ~InFlightGuard() {
+    Observe(false);
+    commits_.fetch_sub(1);
+  }
+};
 }  // namespace
 struct RaftObjectStorage::State {
   std::mutex mutex_;
   std::map<uint64_t, size_t> users_;
+  std::map<uint64_t, uint64_t> deferred_retire_;
   std::exception_ptr error_;
 };
 RaftObjectStorage::RaftObjectStorage(std::shared_ptr<NodeStorage> storage, uint64_t space, RaftObjectOptions options)
@@ -153,11 +174,96 @@ void RaftObjectStorage::Commit(ObjectTransaction transaction) {
     std::rethrow_exception(error);
   }
 }
+void RaftObjectStorage::EnterDraining() { draining_depth_.fetch_add(1); }
+void RaftObjectStorage::LeaveDraining() {
+  if (draining_depth_.fetch_sub(1) == 0) {
+    draining_depth_.fetch_add(1);
+    throw std::logic_error("unbalanced Raft storage drain");
+  }
+}
+auto RaftObjectStorage::TryCommitDetailed(ObjectTransaction transaction) -> TrySubmission {
+  {
+    std::lock_guard lock(state_->mutex_);
+    if (state_->error_) return {TryCommitResult::Error, state_->error_};
+  }
+  if (IsDraining()) return {TryCommitResult::NotAdmitted};
+  for (auto &op : transaction.objects_) op.common_only_ = true;
+  auto submitted = storage_->SubmitObjects(transaction);
+  if (submitted.admission_ == IOAdmission::Stopped) {
+    const auto state = storage_->State();
+    if (const auto error = state.error_ ? state.error_ : state.object_error_) {
+      return {TryCommitResult::Failed, error};
+    }
+    return {TryCommitResult::NotAdmitted};
+  }
+  if (submitted.admission_ != IOAdmission::Accepted) return {TryCommitResult::NotAdmitted};
+  auto &ticket = *submitted.ticket_;
+  InFlightGuard in_flight(in_flight_try_commits_, in_flight_metadata_waits_);
+  while (!ticket.WaitFor(std::chrono::milliseconds(1))) {
+    in_flight.Observe(ticket.WaitingForMetadataAdmission());
+    if (IsDraining()) {
+      ticket.Cancel();
+      // Cancellation is only a request. An admitted Journal write must reach
+      // its actual terminal result before ownership or accounting can change.
+      ticket.Wait();
+      break;
+    }
+  }
+  const auto result = ticket.Result();
+  switch (ticket.Disposition()) {
+    case ObjectTransactionDisposition::Durable:
+      return {TryCommitResult::Durable};
+    case ObjectTransactionDisposition::Yielded:
+      return {TryCommitResult::NotAdmitted, result.error_};
+    case ObjectTransactionDisposition::SpaceUnavailable:
+      return {TryCommitResult::SpaceUnavailable, result.error_};
+    case ObjectTransactionDisposition::Failed:
+      return {TryCommitResult::Failed,
+              result.error_ ? result.error_ : std::make_exception_ptr(std::runtime_error("Raft object commit failed"))};
+    case ObjectTransactionDisposition::Indeterminate: {
+      const auto error = result.error_
+                             ? result.error_
+                             : std::make_exception_ptr(std::runtime_error("Raft object commit indeterminate"));
+      {
+        std::lock_guard lock(state_->mutex_);
+        if (!state_->error_) state_->error_ = error;
+      }
+      return {TryCommitResult::Indeterminate, error};
+    }
+  }
+  return {TryCommitResult::Failed, std::make_exception_ptr(std::runtime_error("Raft object commit failed"))};
+}
+void RaftObjectStorage::RetireOrDefer(uint64_t object, uint64_t kind) {
+  try {
+    if (IsDraining()) {
+      std::lock_guard lock(state_->mutex_);
+      state_->deferred_retire_.emplace(object, kind);
+      return;
+    }
+    const auto sub = TryCommitDetailed({{}, {Own(object, kind, 2)}});
+    if (sub.result_ == TryCommitResult::NotAdmitted || sub.result_ == TryCommitResult::SpaceUnavailable) {
+      std::lock_guard lock(state_->mutex_);
+      state_->deferred_retire_.emplace(object, kind);
+    } else if (sub.result_ == TryCommitResult::Failed) {
+      std::lock_guard lock(state_->mutex_);
+      if (!state_->error_) state_->error_ = sub.error_;
+    }
+  } catch (...) {
+    std::lock_guard lock(state_->mutex_);
+    if (!state_->error_) state_->error_ = std::current_exception();
+  }
+}
 auto RaftObjectStorage::Own(uint64_t object, uint64_t kind, uint64_t status) -> ObjectControlMutation {
   return Change(OWNERS, object, Words({kind, status}));
 }
-auto RaftObjectStorage::Candidate(uint64_t kind) -> uint64_t {
-  std::lock_guard lock(allocation_mutex_);
+auto RaftObjectStorage::Candidate(uint64_t kind, bool cancel_on_drain) -> uint64_t {
+  if (cancel_on_drain && IsDraining()) throw ObjectRetryCancelled();
+  std::unique_lock lock(allocation_mutex_);
+  if (cancel_on_drain) {
+    if (IsDraining()) throw ObjectRetryCancelled();
+    std::lock_guard state_lock(state_->mutex_);
+    if (state_->error_) std::rethrow_exception(state_->error_);
+  }
   if (next_object_ == UINT64_MAX) {
     throw std::runtime_error("Raft object identities exhausted");
   }
@@ -165,8 +271,82 @@ auto RaftObjectStorage::Candidate(uint64_t kind) -> uint64_t {
     throw MetadataCommitBusy("Raft object ownership budget occupied; maintenance or retention must make progress");
   }
   const auto id = next_object_;
-  Commit({{{ObjectOperation::Create, Key(id), 0, ObjectSizeMode::Variable, {}}},
-          {Change(0, 0, Words({MAGIC, 1, id + 1, options_.segment_bytes_})), Own(id, kind, 0)}});
+  ObjectTransaction transaction{{{ObjectOperation::Create, Key(id), 0, ObjectSizeMode::Variable, {}}},
+                                {Change(0, 0, Words({MAGIC, 1, id + 1, options_.segment_bytes_})), Own(id, kind, 0)}};
+  if (!cancel_on_drain) {
+    Commit(std::move(transaction));
+    ++next_object_;
+    ++owned_objects_;
+    return id;
+  }
+  transaction.objects_.front().common_only_ = true;
+  auto submitted = storage_->SubmitObjects(transaction);
+  while (submitted.admission_ == IOAdmission::Full) {
+    candidate_full_retries_.fetch_add(1);
+    if (IsDraining()) throw ObjectRetryCancelled();
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    submitted = storage_->SubmitObjects(transaction);
+  }
+  if (submitted.admission_ != IOAdmission::Accepted) {
+    if (IsDraining()) throw ObjectRetryCancelled();
+    const auto state = storage_->State();
+    if (const auto error = state.error_ ? state.error_ : state.object_error_) std::rethrow_exception(error);
+    throw MetadataError(MetadataErrorCode::NotReady, "Raft object submission stopped");
+  }
+  auto &ticket = *submitted.ticket_;
+  InFlightGuard in_flight(in_flight_try_commits_, in_flight_metadata_waits_);
+  while (!ticket.WaitFor(std::chrono::milliseconds(1))) {
+    in_flight.Observe(ticket.WaitingForMetadataAdmission());
+    if (IsDraining()) {
+      ticket.Cancel();
+      // Wait for the actual result: cancellation may race with Journal admission.
+      ticket.Wait();
+      break;
+    }
+  }
+  const auto result = ticket.Result();
+  switch (ticket.Disposition()) {
+    case ObjectTransactionDisposition::Durable:
+      ++next_object_;
+      ++owned_objects_;
+      if (IsDraining()) {
+        lock.unlock();
+        RetireOrDefer(id, kind);
+        throw ObjectRetryCancelled();
+      }
+      return id;
+    case ObjectTransactionDisposition::Yielded:
+      if (IsDraining()) throw ObjectRetryCancelled();
+      std::rethrow_exception(result.error_ ? result.error_ : std::make_exception_ptr(ObjectRetryCancelled()));
+    case ObjectTransactionDisposition::Indeterminate: {
+      const auto error = result.error_
+                             ? result.error_
+                             : std::make_exception_ptr(std::runtime_error("Raft object commit indeterminate"));
+      {
+        std::lock_guard state_lock(state_->mutex_);
+        if (!state_->error_) state_->error_ = error;
+      }
+      std::rethrow_exception(error);
+    }
+    case ObjectTransactionDisposition::SpaceUnavailable:
+    case ObjectTransactionDisposition::Failed:
+      std::rethrow_exception(result.error_ ? result.error_
+                                         : std::make_exception_ptr(std::runtime_error("Raft object commit failed")));
+  }
+  throw std::runtime_error("Raft object commit failed");
+}
+auto RaftObjectStorage::TryCandidate(uint64_t kind) -> std::optional<uint64_t> {
+  std::unique_lock lock(allocation_mutex_, std::try_to_lock);
+  if (!lock.owns_lock() || IsDraining() || owned_objects_ >= options_.max_owned_objects_) return std::nullopt;
+  if (next_object_ == UINT64_MAX) throw std::runtime_error("Raft object identities exhausted");
+  const auto id = next_object_;
+  const auto sub = TryCommitDetailed({{{ObjectOperation::Create, Key(id), 0, ObjectSizeMode::Variable, {}}},
+                                      {Change(0, 0, Words({MAGIC, 1, id + 1, options_.segment_bytes_})),
+                                       Own(id, kind, 0)}});
+  if (sub.result_ == TryCommitResult::NotAdmitted || sub.result_ == TryCommitResult::SpaceUnavailable) {
+    return std::nullopt;
+  }
+  if (sub.result_ != TryCommitResult::Durable) std::rethrow_exception(sub.error_);
   ++next_object_;
   ++owned_objects_;
   return id;
@@ -216,6 +396,20 @@ void RaftObjectStorage::Append(uint64_t object, const std::vector<std::byte> &by
     offset += size;
   }
 }
+auto RaftObjectStorage::TryAppend(uint64_t object, const std::vector<std::byte> &bytes, size_t &offset)
+    -> TryCommitResult {
+  while (offset < bytes.size()) {
+    const auto size = std::min<uint64_t>(options_.io_chunk_bytes_, bytes.size() - offset);
+    std::vector<std::byte> part(bytes.begin() + static_cast<ptrdiff_t>(offset),
+                                bytes.begin() + static_cast<ptrdiff_t>(offset + size));
+    const auto sub = TryCommitDetailed(
+        {{{ObjectOperation::Append, Key(object), 0, ObjectSizeMode::Variable, std::move(part)}}, {}});
+    if (sub.result_ == TryCommitResult::NotAdmitted) return TryCommitResult::NotAdmitted;
+    if (sub.result_ != TryCommitResult::Durable) std::rethrow_exception(sub.error_);
+    offset += size;
+  }
+  return TryCommitResult::Durable;
+}
 auto RaftObjectStorage::Read(uint64_t object, uint64_t offset, size_t size) -> std::vector<std::byte> {
   std::vector<std::byte> out(size);
   size_t done = 0;
@@ -237,71 +431,120 @@ void RaftObjectStorage::AttachLog(const std::shared_ptr<ObjectLogStore> &log) {
   std::lock_guard lock(state_->mutex_);
   log_ = log;
 }
+auto RaftObjectStorage::DeferredCount() const -> size_t {
+  std::lock_guard lock(state_->mutex_);
+  return state_->deferred_retire_.size();
+}
+auto RaftObjectStorage::RecordedError() const -> std::exception_ptr {
+  std::lock_guard lock(state_->mutex_);
+  return state_->error_;
+}
 auto RaftObjectStorage::Collect(size_t limit) -> size_t {
   size_t count = 0;
-  // Bound examined records as well as deletes. The owning node serializes
-  // maintenance; cursor is only a search hint, durable ownership is authority.
+  // One serialized maintenance caller. State locks protect only in-memory
+  // ownership; no metadata lookup, planning, or submission runs under them.
   for (size_t examined = 0; examined < limit; ++examined) {
-    // Alternate optional log work with ownership retirement. A copied candidate
-    // must not prevent the old objects it replaces from leaving this directory.
-    const bool log_turn = log_turn_;
-    log_turn_ = !log_turn_;
-    if (log_turn) {
-      std::shared_ptr<ObjectLogStore> log;
-      {
-        std::lock_guard lock(state_->mutex_);
-        log = log_.lock();
-      }
-      try {
-        if (log && log->Maintain()) continue;
-      } catch (const MetadataCommitBusy &) {
-        break;
-      } catch (const ObjectIOBusy &) {
-        // Ordinary IO slots/buffers are held, not a failed device operation.
-        // Maintain keeps its current step and retries on a later Store turn.
-        break;
-      }
-    }
-    ProgressWork progress(true);
-    auto page = storage_->Objects().Controls(Key(OWNERS), gc_cursor_, 1);
-    if (page.empty()) {
-      gc_cursor_ = 0;
-      break;
-    }
-    const auto &e = page.front();
-    gc_cursor_ = e.item_ + 1;
-    ByteReader in(e.value_);
-    in.ReadU64();
-    if (in.ReadU64() != 2) {
-      continue;
-    }
+    if (IsDraining()) break;
+    std::optional<std::pair<uint64_t, uint64_t>> deferred;
     {
       std::lock_guard lock(state_->mutex_);
-      if (state_->users_.count(e.item_) != 0) {
-        continue;
-      }
-      // Retired state already prevents acquiring a new lease.
+      if (!state_->deferred_retire_.empty()) deferred = *state_->deferred_retire_.begin();
     }
-    const auto remaining = storage_->Objects().PlanTailTrim(Key(e.item_), options_.io_chunk_bytes_);
     try {
+      bool deferred_space_pressure = false;
+      if (deferred) {
+        const auto [object, kind] = *deferred;
+        const auto owner = Control(OWNERS, object);
+        uint64_t status = 2;
+        if (owner) {
+          ByteReader in(*owner);
+          in.ReadU64();
+          status = in.ReadU64();
+        }
+        if (!owner || status != 0) {
+          std::lock_guard lock(state_->mutex_);
+          state_->deferred_retire_.erase(object);
+          if (owner && status == 2) gc_cursor_ = object;
+        } else {
+          const auto sub = TryCommitDetailed({{}, {Own(object, kind, 2)}});
+          if (sub.result_ == TryCommitResult::NotAdmitted) break;
+          if (sub.result_ == TryCommitResult::SpaceUnavailable) {
+            // Keep deferred_retire_ intact, but fall through to reclamation /
+            // Unmap paths so space pressure does not head-of-line block GC.
+            deferred_space_pressure = true;
+          } else {
+            {
+              std::lock_guard lock(state_->mutex_);
+              state_->deferred_retire_.erase(object);
+            }
+            if (sub.result_ != TryCommitResult::Durable) std::rethrow_exception(sub.error_);
+            gc_cursor_ = object;
+            // Fall through: even Collect(1) can retire AND remove this body.
+          }
+        }
+      }
+      if (!deferred || deferred_space_pressure) {
+        const bool log_turn = log_turn_;
+        log_turn_ = !log_turn_;
+        if (log_turn) {
+          std::shared_ptr<ObjectLogStore> log;
+          {
+            std::lock_guard lock(state_->mutex_);
+            log = log_.lock();
+          }
+          if (log && log->Maintain()) continue;
+        }
+      }
+      ProgressWork progress(true);
+      auto page = storage_->Objects().Controls(Key(OWNERS), gc_cursor_, 1);
+      if (page.empty()) {
+        gc_cursor_ = 0;
+        break;
+      }
+      const auto &e = page.front();
+      gc_cursor_ = e.item_ + 1;
+      ByteReader in(e.value_);
+      in.ReadU64();
+      if (in.ReadU64() != 2) continue;
+      {
+        std::lock_guard lock(state_->mutex_);
+        if (state_->users_.count(e.item_) != 0) continue;
+        // Retired state prevents acquiring a new lease after this short lock.
+      }
+      uint64_t remaining = 0;
+      try {
+        remaining = storage_->Objects().PlanTailTrim(Key(e.item_), options_.io_chunk_bytes_);
+      } catch (const MetadataCommitBusy &) {
+        gc_cursor_ = e.item_;
+        break;
+      } catch (const ObjectIOBusy &) {
+        gc_cursor_ = e.item_;
+        break;
+      }
+      const auto sub = remaining != 0
+                           ? TryCommitDetailed(
+                                 {{{ObjectOperation::Resize, Key(e.item_), remaining, ObjectSizeMode::Variable, {}}},
+                                  {}})
+                           : TryCommitDetailed(
+                                 {{{ObjectOperation::Remove, Key(e.item_), 0, ObjectSizeMode::Variable, {}}},
+                                  {Change(OWNERS, e.item_, std::nullopt)}});
+      if (sub.result_ == TryCommitResult::NotAdmitted || sub.result_ == TryCommitResult::SpaceUnavailable) {
+        gc_cursor_ = e.item_;
+        break;
+      }
+      if (sub.result_ != TryCommitResult::Durable) std::rethrow_exception(sub.error_);
       if (remaining != 0) {
-        // Small receive chunks can create many mappings within one IO chunk.
-        // Bound both bytes and mapping work; persisted length is the restart
-        // cursor. Keep ownership until the final remove, so no orphan is lost.
-        Commit({{{ObjectOperation::Resize, Key(e.item_), remaining, ObjectSizeMode::Variable, {}}}, {}});
         gc_cursor_ = e.item_;
         continue;
       }
-      Commit({{{ObjectOperation::Remove, Key(e.item_), 0, ObjectSizeMode::Variable, {}}},
-              {Change(OWNERS, e.item_, std::nullopt)}});
+      // A retirement record alone does not release the ownership budget.
+      --owned_objects_;
+      ++count;
     } catch (const MetadataCommitBusy &) {
-      // A completed predecessor can still be releasing its internal owners.
-      // Preserve this durable candidate and yield the bounded maintenance turn.
-      gc_cursor_ = e.item_;
+      break;
+    } catch (const ObjectIOBusy &) {
       break;
     }
-    --owned_objects_;
-    ++count;
   }
   return count;
 }

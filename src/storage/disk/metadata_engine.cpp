@@ -151,8 +151,12 @@ class MetadataCache {
   void Close();
 
  private:
-  auto Reclaim() -> bool;
-  void ReportPressure(ImageUse use, bool byte_budget);
+  struct ReclaimMiss {
+    uint32_t borrowed_skipped_{0}, nonreloadable_skipped_{0}, tries_{0};
+    MetadataReclaimStop stop_{MetadataReclaimStop::None};
+  };
+  auto Reclaim(ReclaimMiss *miss = nullptr) -> bool;
+  auto ReportPressure(ImageUse use, bool byte_budget, const ReclaimMiss &miss) -> MetadataImagePressure;
   void Track(const std::shared_ptr<PageState> &page);
   auto LoadLocked(const std::shared_ptr<PageState> &page, ImageUse use) -> std::shared_ptr<const PageImage>;
   void Unqueue(Slot &slot);
@@ -355,7 +359,7 @@ class MetadataPager {
       dirty_[id] = image;
     } else {
       if (working_->pages_.size() >= limit_) {
-        throw MetadataError(MetadataErrorCode::ResourceUnavailable, "metadata page region is full");
+        throw MetadataError(MetadataErrorCode::ResourceUnavailable, "metadata page region is full", true);
       }
       id = static_cast<page_id_t>(working_->pages_.size());
       working_->pages_.push_back(view_.cache_->Describe(id, image));
@@ -772,9 +776,9 @@ void CheckMetadataAdmission(IOAdmission admission) {
 void CheckMetadataJournalAdmission(JournalAdmission admission) {
   if (admission == JournalAdmission::Accepted) return;
   if (admission == JournalAdmission::Full) throw MetadataCommitBusy("metadata Journal capacity is held");
-  throw MetadataError(admission == JournalAdmission::NoSpace ? MetadataErrorCode::ResourceUnavailable
-                                                            : MetadataErrorCode::NotReady,
-                      "metadata Journal did not admit this batch");
+  const bool no_space = admission == JournalAdmission::NoSpace;
+  throw MetadataError(no_space ? MetadataErrorCode::ResourceUnavailable : MetadataErrorCode::NotReady,
+                      "metadata Journal did not admit this batch", no_space);
 }
 
 // F02 Full covers both fixed capacity and current contention. Check the former
@@ -828,8 +832,9 @@ MetadataCache::MetadataCache(MetadataBackend &backend, IOExecutor &executor, con
   frames_.resize(options.max_live_pages_);
   skipped_.reserve(options.max_live_pages_);
 }
-auto MetadataCache::Reclaim() -> bool {
+auto MetadataCache::Reclaim(ReclaimMiss *miss) -> bool {
   std::lock_guard lock(mutex_);
+  if (miss) *miss = {};
   // A candidate with a held body is temporarily ineligible for THIS search.
   // Otherwise the cold hand can keep returning it and starve eligible hot pages.
   auto finish = [&](bool freed) {
@@ -839,7 +844,11 @@ auto MetadataCache::Reclaim() -> bool {
   };
   for (size_t tries = 0; tries < frames_.size(); ++tries) {
     const auto frame = policy_.Candidate();
-    if (!frame) return finish(false);
+    if (!frame) {
+      if (miss) miss->stop_ = MetadataReclaimStop::NoCandidate;
+      return finish(false);
+    }
+    if (miss) ++miss->tries_;
     auto page = frames_[*frame].lock();
     if (!page) {
       policy_.Remove(*frame);
@@ -847,10 +856,12 @@ auto MetadataCache::Reclaim() -> bool {
       continue;
     }
     if (!page->reloadable_) {
+      if (miss) ++miss->nonreloadable_skipped_;
       policy_.SetEvictable(*frame, false);
       continue;
     }
     if (page->body_.use_count() != 1) {
+      if (miss) ++miss->borrowed_skipped_;
       policy_.SetEvictable(*frame, false);
       skipped_.push_back(*frame);
       continue;
@@ -862,36 +873,53 @@ auto MetadataCache::Reclaim() -> bool {
     ++evictions_;
     return finish(true);
   }
+  if (miss) miss->stop_ = MetadataReclaimStop::ScanLimit;
   return finish(false);
 }
-void MetadataCache::ReportPressure(ImageUse use, bool byte_budget) {
-  size_t pending = 0, other_nonreloadable = 0, shared_reloadable = 0, sole_reloadable = 0;
-  uint32_t live;
-  uint64_t count;
+auto MetadataCache::ReportPressure(ImageUse use, bool byte_budget, const ReclaimMiss &miss) -> MetadataImagePressure {
+  MetadataImagePressure result;
+  result.origin_ = use == ImageUse::Preserve ? MetadataImageOrigin::PreserveOld
+                   : (use == ImageUse::Read ? MetadataImageOrigin::ColdRead : MetadataImageOrigin::Create);
+  result.byte_budget_ = byte_budget;
+  result.reclaim_borrowed_skipped_ = miss.borrowed_skipped_;
+  result.reclaim_nonreloadable_skipped_ = miss.nonreloadable_skipped_;
+  result.reclaim_tries_ = miss.tries_;
+  result.reclaim_stop_ = miss.stop_;
   {
     std::lock_guard lock(mutex_);
-    count = ++pressure_events_[static_cast<size_t>(use)];
-    if ((count & (count - 1)) != 0) return;  // First failure, then powers of two per allocation path.
-    live = budget_->live_.load();
-    for (const auto &frame : frames_) {
-      auto page = frame.lock();
-      if (!page || !page->body_) continue;
-      if (page->reloadable_) {
-        if (page->body_.use_count() == 1) ++sole_reloadable;
-        else ++shared_reloadable;
-      } else if (slots_[page->id_]->pending_ == page) {
-        ++pending;
-      } else {
-        ++other_nonreloadable;
+    result.event_ = ++pressure_events_[static_cast<size_t>(use)];
+    result.live_ = budget_->live_.load();
+    result.limit_ = budget_->limit_;
+    result.ownership_sampled_ = (result.event_ & (result.event_ - 1)) == 0;
+    // Keep powers-of-two post-hoc frame scans. Reclaim() miss counters above
+    // are captured directly from the failed eviction pass on every refusal.
+    if (result.ownership_sampled_) {
+      for (const auto &frame : frames_) {
+        auto page = frame.lock();
+        if (!page || !page->body_) continue;
+        if (page->reloadable_) {
+          if (page->body_.use_count() == 1) ++result.sole_reloadable_;
+          else ++result.shared_reloadable_;
+        } else if (slots_[page->id_]->pending_ == page) {
+          ++result.pending_;
+        } else {
+          ++result.other_nonreloadable_;
+        }
       }
     }
   }
-  // Frame ownership is sampled after the failed search. In-flight images can lack a frame.
-  const char *origin = use == ImageUse::Preserve ? "preserve_old" : (use == ImageUse::Read ? "cold_read" : "create");
-  std::fprintf(stderr, "metadata_image_pressure origin=%s admission=%s count=%llu live=%u limit=%u "
-                       "pending=%zu other_nonreloadable=%zu shared_reloadable=%zu sole_reloadable=%zu\n",
-               origin, byte_budget ? "byte_budget" : "page_limit", static_cast<unsigned long long>(count), live,
-               budget_->limit_, pending, other_nonreloadable, shared_reloadable, sole_reloadable);
+  // Preserve the existing sampled pressure log. It is not a fatal record.
+  if (result.ownership_sampled_) {
+    const char *origin = use == ImageUse::Preserve ? "preserve_old" : (use == ImageUse::Read ? "cold_read" : "create");
+    std::fprintf(stderr, "metadata_image_pressure origin=%s admission=%s count=%llu live=%u limit=%u "
+                         "pending=%llu other_nonreloadable=%llu shared_reloadable=%llu sole_reloadable=%llu\n",
+                 origin, byte_budget ? "byte_budget" : "page_limit", static_cast<unsigned long long>(result.event_),
+                 result.live_, result.limit_, static_cast<unsigned long long>(result.pending_),
+                 static_cast<unsigned long long>(result.other_nonreloadable_),
+                 static_cast<unsigned long long>(result.shared_reloadable_),
+                 static_cast<unsigned long long>(result.sole_reloadable_));
+  }
+  return result;
 }
 
 auto MetadataCache::NewImage(ImageUse use) -> std::shared_ptr<PageImage> {
@@ -928,9 +956,11 @@ auto MetadataCache::NewImage(ImageUse use) -> std::shared_ptr<PageImage> {
       }
       budget_->live_.fetch_sub(1);
     }
-    if (!Reclaim()) {
-      ReportPressure(use, counted);
-      throw MetadataCommitBusy("metadata bodies held by dirty versions or readers");
+    ReclaimMiss miss;
+    if (!Reclaim(&miss)) {
+      if (!counted && budget_->live_.load() < budget_->limit_) continue;
+      const auto pressure = ReportPressure(use, counted, miss);
+      throw MetadataCommitBusy("metadata bodies held by dirty versions or readers", pressure);
     }
   }
 }
@@ -1134,10 +1164,17 @@ class MetadataPageWriter {
     for (const auto &page : pages) {
       if (durable_.size() <= static_cast<size_t>(page->id_)) durable_.resize(page->id_ + 1);
       positions.push_back(cache->LockPosition(page->id_));
-      old_bodies.push_back(cache->Preserve(page));
+      try {
+        old_bodies.push_back(cache->Preserve(page));
+      } catch (const MetadataCommitBusy &) {
+        if (requests.empty()) throw;
+        positions.pop_back();
+        break;  // Flush the prepared prefix to release dirty image pressure.
+      }
       requests.push_back({page->id_, IOOperation::Write});
       versions.push_back({page->generation_, page->lsn_});
     }
+    pages.resize(requests.size());
     auto preparation = PrepareMetadataPages(backend_, executor_, requests, true);
     auto &batch = *preparation.batch_;
     for (size_t i = 0; i < requests.size(); i++) {

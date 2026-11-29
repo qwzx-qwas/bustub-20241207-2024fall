@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <atomic>
 #include <exception>
 #include <filesystem>
 #include <memory>
@@ -104,6 +105,8 @@ class NodeStorage {
   void Create(const BootstrapLayout &layout);
   void Open();
   auto State() const -> NodeStorageView;
+  /** Yield only rejected admission attempts; never retry an accepted result. */
+  void WaitForRetry(const std::atomic<bool> *cancelled = nullptr) const;
   /** Operational counters, sampled under component locks; no device IO. */
   auto Usage() -> NodeStorageUsage;
   /** Shared assembly dependency for page caches and Raft work. May be absent. */
@@ -138,7 +141,8 @@ class NodeStorage {
    * Obtain a view for each attempt. A fixed capture returns its protected old
    * view; a sealed source may return Objects() while its owner excludes retire. */
   void ShareObjectRangeBatched(const std::function<ObjectMappingSnapshot()> &source, ObjectKey key,
-                               ObjectKey destination, uint64_t offset, uint64_t length, uint64_t destination_offset);
+                               ObjectKey destination, uint64_t offset, uint64_t length, uint64_t destination_offset,
+                               const std::atomic<bool> *cancelled = nullptr);
   auto ReadObject(const ObjectMappingSnapshot &base, ObjectKey key, uint64_t offset, uint64_t length) -> ObjectRead;
   auto ReadObjectInto(const ObjectMappingSnapshot &base, ObjectKey key, uint64_t offset, uint64_t length,
                       ObjectReadTarget target) -> ObjectRead;

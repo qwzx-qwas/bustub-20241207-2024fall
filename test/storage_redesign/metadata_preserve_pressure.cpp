@@ -55,14 +55,11 @@ int main() try {
   }
   s5::Require(updated > 0, "no pending replacements");
   const auto before = metadata_writes.load();
-  bool busy = false;
-  try {
-    engine.Writeback(32);
-  } catch (const MetadataCommitBusy &e) {
-    busy = std::string(e.what()) == "metadata bodies held by dirty versions or readers";
-  }
-  s5::Require(busy, "writeback did not hit cold old-body pressure");
-  s5::Require(metadata_writes.load() == before, "a metadata overwrite started before preservation succeeded");
+  const auto partial = engine.Writeback(32);
+  s5::Require(partial.outcome_ == MetadataWritebackOutcome::Durable && partial.page_count_ > 0 &&
+                  partial.page_count_ < 32,
+              "preservation pressure did not flush the prepared prefix");
+  s5::Require(metadata_writes.load() > before, "prepared metadata prefix made no progress");
   s5::Require(old->Get(s5::Key(0)) == s5::Value(4300, 1), "old reader lost its original bytes");
   old.reset();
   Drain(engine);

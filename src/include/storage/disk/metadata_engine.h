@@ -59,11 +59,16 @@ enum class MetadataErrorCode { InvalidFormat, Corrupt, ResourceUnavailable, Conf
 
 class MetadataError : public std::runtime_error {
  public:
-  MetadataError(MetadataErrorCode code, const std::string &message) : std::runtime_error(message), code_(code) {}
+  MetadataError(MetadataErrorCode code, const std::string &message, bool transient_space = false)
+      : std::runtime_error(message), code_(code), transient_space_(transient_space) {}
   auto Code() const -> MetadataErrorCode { return code_; }
+  /** True only for temporary space exhaustion (metadata region full / Journal
+   * NoSpace), never for fixed per-request configuration budgets. */
+  auto IsTransientSpace() const -> bool { return transient_space_; }
 
  private:
   MetadataErrorCode code_;
+  bool transient_space_{false};
 };
 
 /** Commit rejected a stale base before any WAL IO. Callers may rebuild their
@@ -76,9 +81,28 @@ class MetadataViewConflict final : public MetadataError {
 
 /** Shared memory, a checkpoint or admitted IO temporarily owns commit capacity.
  * Unlike an oversized batch or exhausted persistent space, this may be retried. */
+// Captured at the rejected image admission and carried by that exact exception.
+// Counts frame/body ownership, not the number of MetadataSnapshot views.
+enum class MetadataImageOrigin { Unknown, Create, ColdRead, PreserveOld };
+enum class MetadataReclaimStop { None, NoCandidate, ScanLimit };
+struct MetadataImagePressure {
+  MetadataImageOrigin origin_{MetadataImageOrigin::Unknown};
+  bool byte_budget_{false};
+  uint32_t live_{0}, limit_{0};
+  uint64_t event_{0}, pending_{0}, other_nonreloadable_{0}, shared_reloadable_{0}, sole_reloadable_{0};
+  bool ownership_sampled_{false};
+  uint32_t reclaim_borrowed_skipped_{0}, reclaim_nonreloadable_skipped_{0}, reclaim_tries_{0};
+  MetadataReclaimStop reclaim_stop_{MetadataReclaimStop::None};
+};
+
 class MetadataCommitBusy final : public MetadataError {
  public:
-  explicit MetadataCommitBusy(const char *message) : MetadataError(MetadataErrorCode::ResourceUnavailable, message) {}
+  explicit MetadataCommitBusy(const char *message, MetadataImagePressure pressure = {})
+      : MetadataError(MetadataErrorCode::ResourceUnavailable, message), pressure_(pressure) {}
+  auto ImagePressure() const noexcept -> const MetadataImagePressure & { return pressure_; }
+
+ private:
+  MetadataImagePressure pressure_;
 };
 
 enum class MetadataWritebackOutcome { Clean, Durable, Failed };

@@ -10,6 +10,21 @@
 
 namespace bustub {
 namespace {
+template <typename F>
+auto RetryAdmission(NodeStorage &storage, F &&work, const std::atomic<bool> *cancelled = nullptr) -> decltype(work()) {
+  for (;;) {
+    if (cancelled && cancelled->load()) throw ObjectRetryCancelled();
+    try {
+      return work();
+    } catch (const MetadataCommitBusy &) {
+      storage.WaitForRetry(cancelled);
+    } catch (const ObjectIOBusy &) {
+      storage.WaitForRetry(cancelled);
+    } catch (const MetadataViewConflict &) {
+      storage.WaitForRetry(cancelled);
+    }
+  }
+}
 void Durable(const JournalResult &r) {
   if (r.outcome_ != JournalOutcome::Durable) {
     if (r.error_) {
@@ -18,11 +33,18 @@ void Durable(const JournalResult &r) {
     throw std::runtime_error("page transaction did not durably publish");
   }
 }
-void Submit(NodeStorage &storage, ObjectTransaction &tx) {
+void Submit(NodeStorage &storage, ObjectTransaction &tx, const std::atomic<bool> *cancelled = nullptr) {
   for (;;) {
+    if (cancelled && cancelled->load()) throw ObjectRetryCancelled();
     auto submitted = storage.SubmitObjects(tx);
     if (submitted.admission_ == IOAdmission::Accepted) {
-      submitted.ticket_->Wait();
+      if (!cancelled) {
+        submitted.ticket_->Wait();
+      } else {
+        while (!submitted.ticket_->WaitFor(std::chrono::milliseconds(1))) {
+          if (cancelled->load()) submitted.ticket_->Cancel();
+        }
+      }
       Durable(submitted.ticket_->Result());
       return;  // release retained result capacity before the next batch
     }
@@ -31,7 +53,7 @@ void Submit(NodeStorage &storage, ObjectTransaction &tx) {
     }
     // Synchronous compatibility facade; decoupling Raft advancement from this
     // wait belongs to F35. No additional thread is created per page request.
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    storage.WaitForRetry(cancelled);
   }
 }
 auto Descriptor(ObjectPageOptions options, uint64_t objects, std::optional<uint64_t> sealed = std::nullopt)
@@ -97,29 +119,17 @@ struct ObjectPageStorage::Impl {
 };
 ObjectPageStorage::ObjectPageStorage(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 ObjectPageStorage::~ObjectPageStorage() = default;
-auto ObjectPageStorage::Create(std::shared_ptr<NodeStorage> storage, ObjectPageOptions options)
+auto ObjectPageStorage::Create(std::shared_ptr<NodeStorage> storage, ObjectPageOptions options,
+                               const std::atomic<bool> *cancelled)
     -> std::shared_ptr<ObjectPageStorage> {
   auto impl = std::make_unique<Impl>(storage, 0, options);  // validate before allocating identity
-  for (;;) {
-    ObjectSpaceCreation creation;
-    try {
-      creation = storage->CreateObjectSpace(storage->Objects());
-    } catch (const MetadataViewConflict &) {
-      // No identity was allocated by this rejected attempt.
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
-      continue;
-    } catch (const MetadataCommitBusy &) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
-      continue;
-    }
-    Durable(creation.result_);  // Accepted results must never enter a retry catch.
-    impl->space_ = *creation.space_;
-    break;
-  }
+  auto creation = RetryAdmission(*storage, [&] { return storage->CreateObjectSpace(storage->Objects()); }, cancelled);
+  Durable(creation.result_);  // Accepted results must never enter a retry catch.
+  impl->space_ = *creation.space_;
   ObjectTransaction tx{{},
                        {{{impl->space_, 0}, 0, Descriptor(options, 0)},
                         {options.registry_, impl->space_, std::vector<std::byte>{std::byte{1}}}}};
-  Submit(*storage, tx);
+  Submit(*storage, tx, cancelled);
   return std::shared_ptr<ObjectPageStorage>(new ObjectPageStorage(std::move(impl)));
 }
 auto ObjectPageStorage::Open(std::shared_ptr<NodeStorage> storage, uint64_t space, ObjectPageOptions options)
@@ -211,26 +221,29 @@ auto ObjectPageStorage::Capture(uint64_t next_page, std::optional<std::vector<pa
   }
   return capture;
 }
-auto ObjectPageStorage::Clone(std::shared_ptr<NodeStorage> storage, const ObjectPageCapture &capture)
+auto ObjectPageStorage::Clone(std::shared_ptr<NodeStorage> storage, const ObjectPageCapture &capture,
+                              const std::atomic<bool> *cancelled)
     -> std::shared_ptr<ObjectPageStorage> {
-  auto result = Create(storage, capture.options_);
-  result->EnsurePages(capture.next_);
+  auto result = Create(storage, capture.options_, cancelled);
+  result->EnsurePages(capture.next_, cancelled);
   // Range construction owns batching; a sparse source is scanned by mappings.
   for (uint64_t n = 1; n <= capture.objects_; ++n) {
     const ObjectKey source{capture.space_, n}, destination{result->Space(), n};
+    const auto described = RetryAdmission(*storage, [&] { return capture.view_.Describe(source); }, cancelled);
     const auto size =
-        std::min<uint64_t>(capture.view_.Describe(source).size_,
+        std::min<uint64_t>(described.size_,
                            capture.next_ > (n - 1) * capture.options_.pages_per_object_
                                ? (capture.next_ - (n - 1) * capture.options_.pages_per_object_) * BUSTUB_PAGE_SIZE
                                : 0);
     for (uint64_t offset = 0; offset < size;) {
-      const auto resolved = capture.view_.Resolve(source, offset, size - offset);
+      const auto resolved =
+          RetryAdmission(*storage, [&] { return capture.view_.Resolve(source, offset, size - offset); }, cancelled);
       if (resolved.spans_.empty()) throw std::runtime_error("clone mapping made no progress");
       for (const auto &span : resolved.spans_) {
         if (!span.data_) continue;
         if (!capture.pages_) {
           storage->ShareObjectRangeBatched([&capture] { return capture.view_; }, source, destination, span.offset_,
-                                           span.size_, span.offset_);
+                                           span.size_, span.offset_, cancelled);
           continue;
         }
         const auto first = (n - 1) * capture.options_.pages_per_object_;
@@ -247,7 +260,7 @@ auto ObjectPageStorage::Clone(std::shared_ptr<NodeStorage> storage, const Object
           const auto stop = std::min<uint64_t>((static_cast<uint64_t>(*(last - 1)) - first + 1) * BUSTUB_PAGE_SIZE,
                                                span.offset_ + span.size_);
           storage->ShareObjectRangeBatched([&capture] { return capture.view_; }, source, destination, start,
-                                           stop - start, start);
+                                           stop - start, start, cancelled);
           page = last;
         }
       }
@@ -256,20 +269,21 @@ auto ObjectPageStorage::Clone(std::shared_ptr<NodeStorage> storage, const Object
   }
   uint64_t cursor = 1;
   for (;;) {
-    const auto entries = capture.view_.Controls({capture.space_, 0}, cursor, 1);
+    const auto entries =
+        RetryAdmission(*storage, [&] { return capture.view_.Controls({capture.space_, 0}, cursor, 1); }, cancelled);
     if (entries.empty()) break;
     const auto &e = entries.front();
     ObjectTransaction tx{{}, {{{result->Space(), 0}, e.item_, std::vector<std::byte>{std::byte{1}, std::byte{2}}}}};
-    Submit(*storage, tx);
+    Submit(*storage, tx, cancelled);
     cursor = e.item_ + 1;
   }
   return result;
 }
-void ObjectPageStorage::Seal(uint64_t next_page) {
+void ObjectPageStorage::Seal(uint64_t next_page, const std::atomic<bool> *cancelled) {
   std::lock_guard<std::mutex> lock(impl_->allocation_);
   impl_->Writable();
   ObjectTransaction tx{{}, {{{impl_->space_, 0}, 0, Descriptor(impl_->options_, impl_->objects_, next_page)}}};
-  Submit(*impl_->storage_, tx);
+  Submit(*impl_->storage_, tx, cancelled);
   impl_->sealed_ = next_page;
 }
 auto ObjectPageStorage::SealedPageCount() const -> uint64_t {
@@ -280,7 +294,8 @@ auto ObjectPageStorage::Space() const -> uint64_t { return impl_->space_; }
 auto ObjectPageStorage::MemoryAlignment() const -> size_t { return impl_->caps_.memory_alignment_; }
 auto ObjectPageStorage::MaxBatchPages() const -> size_t { return impl_->caps_.max_batch_pages_; }
 auto ObjectPageStorage::WriteDomain(page_id_t page) const -> uint64_t { return impl_->Key(page).number_; }
-void ObjectPageStorage::EnsurePages(uint64_t count) {
+void ObjectPageStorage::EnsurePages(uint64_t count) { EnsurePages(count, nullptr); }
+void ObjectPageStorage::EnsurePages(uint64_t count, const std::atomic<bool> *cancelled) {
   std::lock_guard<std::mutex> lock(impl_->allocation_);
   impl_->Writable();
   const uint64_t needed = (count + impl_->options_.pages_per_object_ - 1) / impl_->options_.pages_per_object_;
@@ -293,42 +308,35 @@ void ObjectPageStorage::EnsurePages(uint64_t count) {
                            ObjectSizeMode::Variable,
                            {}});
     tx.controls_.push_back({{impl_->space_, 0}, 0, Descriptor(impl_->options_, next)});
-    Submit(*impl_->storage_, tx);
+    Submit(*impl_->storage_, tx, cancelled);
     impl_->objects_ = next;
   }
 }
 void ObjectPageStorage::Read(const PageBuffer &b) {
-  impl_->CheckPage(b.page_);
-  for (;;) {
-    try {
-      auto read =
-          impl_->storage_->ReadObjectInto(impl_->storage_->Objects(), impl_->Key(b.page_), impl_->Offset(b.page_),
-                                          BUSTUB_PAGE_SIZE, {b.data_, b.capacity_, b.owner_});
-      read.Finish();
-      if (read.Size() != BUSTUB_PAGE_SIZE) {
-        throw std::runtime_error("short database page");
-      }
-      return;
-    } catch (const ObjectIOBusy &) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-  }
+  auto read = RetryAdmission(*impl_->storage_, [&] {
+    impl_->CheckPage(b.page_);
+    return impl_->storage_->ReadObjectInto(impl_->storage_->Objects(), impl_->Key(b.page_), impl_->Offset(b.page_),
+                                           BUSTUB_PAGE_SIZE, {b.data_, b.capacity_, b.owner_});
+  });
+  read.Finish();
+  if (read.Size() != BUSTUB_PAGE_SIZE) throw std::runtime_error("short database page");
 }
 auto ObjectPageStorage::Prefetch(const PageBuffer &b, std::function<void(std::exception_ptr)> complete) -> bool {
   impl_->CheckPage(b.page_);
   return impl_->storage_->PrefetchObjectInto(impl_->storage_->Objects(), impl_->Key(b.page_), impl_->Offset(b.page_),
                                              BUSTUB_PAGE_SIZE, {b.data_, b.capacity_, b.owner_}, std::move(complete));
 }
-void ObjectPageStorage::Write(const std::vector<PageBuffer> &buffers) {
+void ObjectPageStorage::Write(const std::vector<PageBuffer> &buffers) { Write(buffers, nullptr); }
+void ObjectPageStorage::Write(const std::vector<PageBuffer> &buffers, const std::atomic<bool> *cancelled) {
   impl_->Writable();
   ObjectTransaction tx;
   for (const auto &b : buffers) {
-    impl_->CheckPage(b.page_);
+    RetryAdmission(*impl_->storage_, [&] { impl_->CheckPage(b.page_); }, cancelled);
     ObjectMutation op{ObjectOperation::Write, impl_->Key(b.page_), impl_->Offset(b.page_), ObjectSizeMode::Fixed, {}};
     op.source_ = ObjectWriteSource{b.data_, BUSTUB_PAGE_SIZE, b.capacity_, b.owner_};
     tx.objects_.push_back(std::move(op));
   }
-  Submit(*impl_->storage_, tx);
+  Submit(*impl_->storage_, tx, cancelled);
 }
 void ObjectPageStorage::Delete(page_id_t page) {
   // Legacy index/cache deletion has no durable parent-change proof. It must not
@@ -339,8 +347,8 @@ void ObjectPageStorage::RetirePage(page_id_t page, page_id_t link,
                                    const std::array<char, BUSTUB_PAGE_SIZE> &replacement) {
   std::lock_guard<std::mutex> lock(impl_->allocation_);
   impl_->Writable();
-  impl_->CheckPage(page);
-  impl_->CheckPage(link);
+  RetryAdmission(*impl_->storage_, [&] { impl_->CheckPage(page); });
+  RetryAdmission(*impl_->storage_, [&] { impl_->CheckPage(link); });
   ObjectMutation write{ObjectOperation::Write, impl_->Key(link), impl_->Offset(link), ObjectSizeMode::Fixed, {}};
   write.bytes_.resize(BUSTUB_PAGE_SIZE);
   std::memcpy(write.bytes_.data(), replacement.data(), replacement.size());
@@ -378,11 +386,15 @@ void ObjectPageStorage::Retire() {
   if (manifest) {
     const ObjectKey key{impl_->space_, 0};
     for (;;) {
-      const auto view = impl_->storage_->Objects();
-      if (view.Describe(key).size_ == 0) break;
+      uint64_t length;
+      {
+        const auto view = impl_->storage_->Objects();
+        if (view.Describe(key).size_ == 0) break;
+        length = view.PlanTailTrim(key, impl_->caps_.max_write_bytes_);
+      }
       ObjectTransaction trim{{{ObjectOperation::Resize,
                                key,
-                               view.PlanTailTrim(key, impl_->caps_.max_write_bytes_),
+                               length,
                                ObjectSizeMode::Variable,
                                {}}},
                              {}};
@@ -398,11 +410,14 @@ void ObjectPageStorage::Retire() {
     const auto last = impl_->objects_;
     const ObjectKey key{impl_->space_, last};
     for (;;) {
-      const auto view = impl_->storage_->Objects();
-      if (view.Describe(key).size_ == 0) {
-        break;
+      uint64_t length;
+      {
+        const auto view = impl_->storage_->Objects();
+        if (view.Describe(key).size_ == 0) {
+          break;
+        }
+        length = view.PlanTailTrim(key, impl_->caps_.max_write_bytes_);
       }
-      const auto length = view.PlanTailTrim(key, impl_->caps_.max_write_bytes_);
       ObjectTransaction trim;
       trim.objects_.push_back({ObjectOperation::Resize, key, length, ObjectSizeMode::Fixed, {}});
       Submit(*impl_->storage_, trim);

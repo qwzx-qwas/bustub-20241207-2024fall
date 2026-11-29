@@ -22,6 +22,9 @@
 #include "common/byte_codec.h"
 
 namespace bustub {
+void SnapshotStore::EnterDraining() { if (object_) object_->EnterDraining(); }
+void SnapshotStore::LeaveDraining() { if (object_) object_->LeaveDraining(); }
+
 namespace {
 
 constexpr std::array<std::byte, 8> SNAPSHOT_MAGIC{std::byte{'B'}, std::byte{'R'}, std::byte{'S'}, std::byte{'N'},

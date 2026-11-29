@@ -575,6 +575,15 @@ NodeStorage::~NodeStorage() {
 void NodeStorage::Create(const BootstrapLayout &layout) { impl_->Begin(&layout); }
 void NodeStorage::Open() { impl_->Begin(nullptr); }
 auto NodeStorage::State() const -> NodeStorageView { return impl_->State(); }
+void NodeStorage::WaitForRetry(const std::atomic<bool> *cancelled) const {
+  const auto state = State();
+  if (state.error_) std::rethrow_exception(state.error_);
+  if (state.object_error_) std::rethrow_exception(state.object_error_);
+  if (cancelled && cancelled->load()) throw ObjectRetryCancelled();
+  if (state.phase_ != NodeStoragePhase::Serving || !state.object_read_)
+    throw MetadataError(MetadataErrorCode::NotReady, "object storage unavailable during admission retry");
+  std::this_thread::sleep_for(std::chrono::milliseconds(1));
+}
 auto NodeStorage::Read() -> MetadataSnapshot {
   auto call = impl_->Acquire();
   return call.context_->metadata_->Read();
@@ -703,18 +712,22 @@ auto NodeStorage::ShareObjectRange(const ObjectMappingSnapshot &source, ObjectKe
 }
 void NodeStorage::ShareObjectRangeBatched(const std::function<ObjectMappingSnapshot()> &source, ObjectKey key,
                                           ObjectKey destination, uint64_t offset, uint64_t length,
-                                          uint64_t destination_offset) {
+                                          uint64_t destination_offset, const std::atomic<bool> *cancelled) {
   uint64_t done = 0, bound = 64U * 1024U;
   while (done < length) {
+    if (cancelled && cancelled->load()) throw ObjectRetryCancelled();
     const auto take = std::min(bound, length - done);
     JournalResult result;
     try {
       result = ShareObjectRange(source(), key, destination, offset + done, take, destination_offset + done);
     } catch (const MetadataViewConflict &) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      WaitForRetry(cancelled);
       continue;
     } catch (const MetadataCommitBusy &) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      WaitForRetry(cancelled);
+      continue;
+    } catch (const ObjectIOBusy &) {
+      WaitForRetry(cancelled);
       continue;
     } catch (const ObjectMappingPlanFull &) {
       if (take <= BUSTUB_PAGE_SIZE) throw;

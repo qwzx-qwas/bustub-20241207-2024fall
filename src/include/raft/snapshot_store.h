@@ -96,6 +96,8 @@ class SnapshotStore {
       -> std::unique_ptr<SnapshotStore>;
 
   static auto OpenObjects(std::shared_ptr<RaftObjectStorage> storage) -> std::unique_ptr<SnapshotStore>;
+  void EnterDraining();
+  void LeaveDraining();
   auto Capture(uint64_t index, uint64_t term, RaftStateMachine &machine) -> RaftSnapshot;
   auto PrepareCapture(uint64_t index, uint64_t term, RaftStateMachine &machine) -> std::shared_ptr<SnapshotCapture>;
   auto Input(const RaftSnapshot &snapshot) -> SnapshotInput;

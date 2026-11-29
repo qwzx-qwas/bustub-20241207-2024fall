@@ -4,6 +4,9 @@
 #include "common/byte_codec.h"
 #include "recovery/page_snapshot.h"
 namespace bustub {
+void ObjectSnapshotStore::EnterDraining() { storage_->EnterDraining(); }
+void ObjectSnapshotStore::LeaveDraining() { storage_->LeaveDraining(); }
+
 ObjectSnapshotStore::ObjectSnapshotStore(std::shared_ptr<RaftObjectStorage> storage) : storage_(std::move(storage)) {
   const auto root = storage_->Control(3, 0);
   if (!root) {
@@ -169,27 +172,37 @@ void ObjectSnapshotStore::CheckCapture(uint64_t index, uint64_t term) {
 auto ObjectSnapshotStore::PrepareCapture(uint64_t index, uint64_t term, RaftStateMachine &machine)
     -> std::shared_ptr<SnapshotCapture> {
   CheckCapture(index, term);
-  auto writer = machine.CaptureSharedSnapshot(*storage_->storage_, index, term);
-  if (!writer) return {};
-  auto body = std::make_shared<Body>(Body{{1, 0, "", index, term, 0, 0}, 0});
-  auto candidate = std::make_shared<SnapshotCapture>();
-  candidate->index_ = index;
-  candidate->term_ = term;
-  candidate->build_ = [storage = storage_, body, writer = std::move(writer)]() mutable {
-    const auto result = writer(*storage->storage_, storage->Key(body->object_), storage->options_.max_snapshot_bytes_);
-    body->info_.payload_size_ = result.size_;
-    body->info_.payload_checksum_ = result.checksum_;
-    body->info_.snapshot_id_ = std::to_string(body->info_.last_included_index_) + "-" +
-                              std::to_string(body->info_.last_included_term_) + "-" + std::to_string(result.checksum_);
-    writer = {};  // Release dirty copies and old working-state ownership after construction.
-  };
-  candidate->publish_ = [this, body] { return Publish(*body, true); };
-  candidate->cancel_ = [storage = storage_, body] {
-    storage->Commit({{}, {storage->Own(body->object_, 2, 2)}});
-  };
-  // Candidate ownership is persisted before handing the work to an executor.
-  body->object_ = storage_->Candidate(2);
-  return candidate;
+  if (!machine.SupportsSharedSnapshot(*storage_->storage_, index)) return {};
+  // Persist ownership before capturing any old views that could block allocation.
+  const auto object = storage_->Candidate(2, true);
+  try {
+    auto writer = machine.CaptureSharedSnapshot(*storage_->storage_, index, term);
+    if (!writer) {
+      storage_->RetireOrDefer(object, 2);
+      return {};
+    }
+    auto body = std::make_shared<Body>(Body{{1, 0, "", index, term, 0, 0}, object});
+    auto candidate = std::make_shared<SnapshotCapture>();
+    candidate->index_ = index;
+    candidate->term_ = term;
+    candidate->build_ = [storage = storage_, body, writer = std::move(writer)]() mutable {
+      const auto result = writer(*storage->storage_, storage->Key(body->object_), storage->options_.max_snapshot_bytes_);
+      body->info_.payload_size_ = result.size_;
+      body->info_.payload_checksum_ = result.checksum_;
+      body->info_.snapshot_id_ = std::to_string(body->info_.last_included_index_) + "-" +
+                                std::to_string(body->info_.last_included_term_) + "-" + std::to_string(result.checksum_);
+      writer = {};  // Release dirty copies and old working-state ownership after construction.
+    };
+    candidate->publish_ = [this, body] { return Publish(*body, true); };
+    candidate->cancel_ = [storage = storage_, body] {
+      storage->RetireOrDefer(body->object_, 2);
+    };
+    return candidate;
+  } catch (...) {
+    const auto err = std::current_exception();
+    storage_->RetireOrDefer(object, 2);
+    std::rethrow_exception(err);
+  }
 }
 auto ObjectSnapshotStore::Capture(uint64_t index, uint64_t term, RaftStateMachine &machine) -> RaftSnapshot {
   if (auto candidate = PrepareCapture(index, term, machine)) {
@@ -236,10 +249,7 @@ auto ObjectSnapshotStore::Capture(uint64_t index, uint64_t term, RaftStateMachin
     const auto error = std::current_exception();
     // A poisoned context rejects this cleanup too; uncertain publication is
     // never converted to a cancelled candidate or deleted on that path.
-    try {
-      storage_->Commit({{}, {storage_->Own(body.object_, 2, 2)}});
-    } catch (...) {
-    }
+    storage_->RetireOrDefer(body.object_, 2);
     std::rethrow_exception(error);
   }
 }
@@ -394,16 +404,13 @@ auto ObjectSnapshotStore::BeginDelta(const RaftSnapshot &target, const RaftSnaps
     if (*old) check.push_back(storage_->Own((*old)->object_, 2, 2));
   storage_->Check(check);
   if (download_) Cancel(download_->body_.info_.snapshot_id_);
-  Body body{target, storage_->Candidate(2)};
+  Body body{target, storage_->Candidate(2, true)};
   try {
-    const auto scratch = storage_->Candidate(2);
+    const auto scratch = storage_->Candidate(2, true);
     download_ = Download{body, 0, false, DeltaReceive{session, scratch, source->object_, 0, std::move(input), {}}};
   } catch (...) {
     const auto error = std::current_exception();
-    try {
-      storage_->Commit({{}, {storage_->Own(body.object_, 2, 2)}});
-    } catch (...) {
-    }
+    storage_->RetireOrDefer(body.object_, 2);
     std::rethrow_exception(error);
   }
   return true;
@@ -468,8 +475,7 @@ void ObjectSnapshotStore::FinishDelta() {
                     {}});
   for (const auto &part : delta.parts_) {
     const auto object = part.reuse_ ? delta.base_object_ : delta.scratch_;
-    const auto source = storage_->storage_->Objects();
-    storage_->storage_->ShareObjectRangeBatched([&source] { return source; }, storage_->Key(object),
+    storage_->storage_->ShareObjectRangeBatched([this] { return storage_->storage_->Objects(); }, storage_->Key(object),
                                                 storage_->Key(d.body_.object_), part.source_, part.size_, part.offset_);
   }
   const auto input = Source(d.body_);
@@ -510,7 +516,7 @@ auto ObjectSnapshotStore::Stage(const SnapshotChunk &chunk) -> SnapshotStageResu
     if (download_) {
       Cancel(download_->body_.info_.snapshot_id_);
     }
-    body.object_ = storage_->Candidate(2);
+    body.object_ = storage_->Candidate(2, true);
     download_ = Download{std::move(body), 0, false};
   }
   auto &d = *download_;
@@ -563,9 +569,8 @@ auto ObjectSnapshotStore::StagedInput(std::string_view id) -> std::optional<Snap
 }
 void ObjectSnapshotStore::Cancel(std::string_view id) {
   if (download_ && download_->body_.info_.snapshot_id_ == id) {
-    std::vector<ObjectControlMutation> retire{storage_->Own(download_->body_.object_, 2, 2)};
-    if (download_->delta_) retire.push_back(storage_->Own(download_->delta_->scratch_, 2, 2));
-    storage_->Commit({{}, std::move(retire)});
+    storage_->RetireOrDefer(download_->body_.object_, 2);
+    if (download_->delta_) storage_->RetireOrDefer(download_->delta_->scratch_, 2);
     download_.reset();
   }
 }

@@ -111,6 +111,6 @@ struct BufferPoolState : std::enable_shared_from_this<BufferPoolState> {
   void Unpin(FrameHeader &f);
   auto Buffer(FrameHeader &f) -> PageBuffer;
   auto Fetch(page_id_t page, bool write, AccessType type) -> FrameHeader *;
-  void Flush(const std::vector<std::pair<page_id_t, uint64_t>> &pages);
+  void Flush(const std::vector<std::pair<page_id_t, uint64_t>> &pages, const std::atomic<bool> *cancelled = nullptr);
 };
 }  // namespace bustub

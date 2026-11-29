@@ -26,6 +26,8 @@
 #include <vector>
 
 #include "distributed/client_protocol.h"
+#include "distributed/node_performance_diagnostic.h"
+#include "distributed/node_diagnostic.h"
 #include "distributed/raft_state_machine.h"
 #include "raft/object_storage.h"
 #include "raft/raft_node.h"
@@ -77,6 +79,7 @@ struct DistributedNodeConfig {
 
 /** Production assembly for one static BusTub Raft node and its stable client endpoint. */
 class DistributedNode {
+  friend class DistributedNodeTestPeer;
  public:
   static auto Open(DistributedNodeConfig config, std::shared_ptr<DurableStorage> storage = nullptr)
       -> std::unique_ptr<DistributedNode>;
@@ -84,6 +87,8 @@ class DistributedNode {
 
   void Start();
   void Stop();
+  void FlushFatalDiagnostic() noexcept;
+  auto DumpPerformanceDiagnostic() -> bool;
   auto HandleRequest(const ClientRequestV1 &request) -> ClientResponseV1;
 
   auto ClientEndpoint() const -> TcpEndpoint;
@@ -93,6 +98,7 @@ class DistributedNode {
  private:
   DistributedNode(DistributedNodeConfig config, std::shared_ptr<DurableStorage> storage);
   void Initialize();
+  void RecordFatal(const char *boundary, const std::exception *error) noexcept;
   void TickLoop();
   void ClientLoop();
   void Wake();
@@ -102,6 +108,7 @@ class DistributedNode {
   void MaybeCreateSnapshot();
   void ReconcileActiveWrite();
   struct ActiveWrite;
+  void ObservePerformanceWrite(ActiveWrite &active);
   auto AcquireWrite(const std::shared_ptr<ActiveWrite> &active) -> bool;
   void ReleaseWrite(const std::shared_ptr<ActiveWrite> &active);
   void FinishWrite(const std::shared_ptr<ActiveWrite> &active, ClientResponseStatus status,
@@ -137,6 +144,7 @@ class DistributedNode {
   std::shared_ptr<DurableStorage> storage_;
   std::shared_ptr<NodeStorage> local_storage_;
   std::shared_ptr<RaftObjectStorage> object_storage_;
+  bool storage_draining_{false};
   std::unique_ptr<NodeDirectory> directory_;
   std::shared_ptr<TcpRaftTransport> transport_;
   std::shared_ptr<BusTubRaftStateMachine> state_machine_;
@@ -144,6 +152,8 @@ class DistributedNode {
   mutable std::mutex mutex_;
   std::condition_variable state_changed_;
   std::exception_ptr fatal_error_;
+  NodeFatalDiagnostic first_fatal_;
+  int fatal_diagnostic_fd_{-1};
   struct WriteWork {
     enum class Phase { ANALYZE, PREPARE, RESULT };
     Phase phase_;
@@ -161,6 +171,8 @@ class DistributedNode {
     size_t bytes_{0}, command_limit_{0};
     ResourceCharge charge_;
     uint64_t proposal_index_{0}, proposal_term_{0};
+    NodeWriteSample perf_{};
+    std::atomic<uint64_t> perf_first_prepare_start_{0}, perf_first_prepare_end_{0};
     bool claimed_{false};
     bool window_{false};
     std::optional<ClientSessionRequestV2> control_;
@@ -182,6 +194,10 @@ class DistributedNode {
   std::weak_ptr<ActiveWrite> control_work_;
   std::unordered_map<table_oid_t, TableWrites> table_writes_;
   std::set<uint64_t> catalog_writes_;
+  NodePerformanceDiagnostic performance_diagnostic_;
+  uint64_t performance_diagnostic_client_{0};
+  int performance_diagnostic_fd_{-1};
+  const P3DiagnosticSelection *performance_selection_{nullptr};
   uint64_t next_write_{0};
   size_t write_bytes_{0};
   std::shared_ptr<ResourceAccount> write_memory_;

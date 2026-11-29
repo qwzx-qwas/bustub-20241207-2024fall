@@ -19,6 +19,7 @@
 #include <utility>
 
 #include "snapshot_tasks.h"
+#include "storage/disk/node_storage.h"
 
 namespace bustub {
 namespace {
@@ -149,7 +150,12 @@ void RaftNode::Start(Operation operation) {
 void RaftNode::Poll() {
   if (poll_work_) {
     auto poll = std::move(poll_work_);
-    if (!poll()) poll_work_ = std::move(poll);
+    try {
+      if (!poll()) poll_work_ = std::move(poll);
+    } catch (...) {
+      poll_work_ = std::move(poll);
+      throw;
+    }
   }
   if (operation_ && operation_->Done()) {
     auto completed = std::move(operation_);
@@ -175,7 +181,15 @@ void RaftNode::Poll() {
 }
 
 void RaftNode::Drain() {
+  struct StorageDrainingGuard {
+    SnapshotStore *store_;
+    explicit StorageDrainingGuard(SnapshotStore *store) : store_(store) {
+      if (store_) store_->EnterDraining();
+    }
+    ~StorageDrainingGuard() { if (store_) store_->LeaveDraining(); }
+  } storage_draining(snapshot_store_.get());
   draining_ = true;
+  state_machine_->SetSnapshotDraining(true);
   pending_messages_.clear();
   while (operation_ || snapshot_build_) {
     Poll();
@@ -184,6 +198,7 @@ void RaftNode::Drain() {
   business_tasks_->Drain();
   storage_tasks_->Drain();
   if (snapshot_tasks_) snapshot_tasks_->Drain();
+  state_machine_->SetSnapshotDraining(false);
   draining_ = false;
 }
 
@@ -352,7 +367,16 @@ void RaftNode::FailStop() {
 auto RaftNode::AppendLogDurably(const std::vector<ReplicatedLogEntry> &entries) -> Operation {
   try {
     co_await Slow([&] {
+      const auto captured = diagnostic_timings_ && !entries.empty() &&
+          std::all_of(entries.begin(), entries.end(), [&](const auto &entry) {
+            return entry.term_ == entries.front().term_;
+          });
+      const auto slot = captured
+          ? diagnostic_timings_->Begin(RaftDiagnosticTimings::Api::Append, entries.front().index_,
+                                       entries.back().index_, entries.front().term_)
+          : 0;
       log_store_->Append(entries);
+      if (captured) diagnostic_timings_->End(RaftDiagnosticTimings::Api::Append, slot);
       return true;
     });
     co_await UpdateLogTip();
@@ -1145,6 +1169,14 @@ auto RaftNode::RunSnapshot() -> Operation {
   try {
     snapshot_capture_ = co_await Slow([&] { return snapshot_store_->PrepareCapture(index, *term, *state_machine_); }, true);
     if (snapshot_capture_) {
+      if (draining_) {
+        auto capture = std::move(snapshot_capture_);
+        capture->build_ = {};
+        co_await Slow([&] { capture->cancel_(); return true; });
+        state_machine_->SetRaftSnapshotProgress(SnapshotPhase::None, 0);
+        snapshot_building_ = false;
+        co_return;
+      }
       struct Admission {
         RaftNode *node_;
         auto await_ready() -> bool {
@@ -1164,6 +1196,11 @@ auto RaftNode::RunSnapshot() -> Operation {
       co_await Admission{this};
       co_return;  // The executor owns immutable input; the protocol can proceed.
     }
+    if (draining_) {
+      state_machine_->SetRaftSnapshotProgress(SnapshotPhase::None, 0);
+      snapshot_building_ = false;
+      co_return;
+    }
     co_await Slow(
         [&] {
           try {
@@ -1180,6 +1217,14 @@ auto RaftNode::RunSnapshot() -> Operation {
         true);
     co_await FinishSnapshotPublication();
     snapshot_building_ = false;
+  } catch (const ObjectRetryCancelled &) {
+    snapshot_building_ = false;
+    state_machine_->SetRaftSnapshotProgress(SnapshotPhase::None, 0);
+    if (!draining_) {
+      FailStop();
+      throw;
+    }
+    co_return;
   } catch (...) {
     snapshot_building_ = false;
     FailStop();
@@ -1190,7 +1235,17 @@ auto RaftNode::FinishSnapshotCapture() -> Operation {
   auto capture = std::move(snapshot_capture_);
   auto work = std::move(snapshot_build_);
   std::exception_ptr error;
-  try { static_cast<void>(work->Take()); } catch (...) { error = std::current_exception(); }
+  bool cancelled = false;
+  try {
+    static_cast<void>(work->Take());
+  } catch (const ObjectRetryCancelled &) {
+    if (!draining_) throw;
+    cancelled = true;
+  } catch (...) {
+    error = std::current_exception();
+  }
+  work.reset();
+  capture->build_ = {};  // Release captured views before cancel/publish commits.
   if (error) {
     co_await Slow([&] { try { capture->cancel_(); } catch (...) {} return true; });
     snapshot_building_ = false;
@@ -1198,16 +1253,19 @@ auto RaftNode::FinishSnapshotCapture() -> Operation {
   }
   // The captured boundary is committed and survives term changes. A newer
   // installed snapshot supersedes it; never publish the old image over that.
-  if (draining_ || role_ == RaftRole::STOPPED ||
+  if (cancelled || draining_ || role_ == RaftRole::STOPPED ||
       (latest_snapshot_ && latest_snapshot_->last_included_index_ >= capture->index_)) {
+    state_machine_->SetRaftSnapshotProgress(SnapshotPhase::Cancel, capture->index_);
     co_await Slow([&] { capture->cancel_(); return true; });
   } else {
+    state_machine_->SetRaftSnapshotProgress(SnapshotPhase::Publish, capture->index_);
     const auto term = co_await Slow([&] { return log_store_->TermAt(capture->index_); });
     if (term != std::optional<uint64_t>{capture->term_} || capture->index_ > hard_state_.commit_index_)
       throw std::runtime_error("captured snapshot no longer matches committed history");
     co_await Slow([&] { return capture->publish_(); });
     co_await FinishSnapshotPublication();
   }
+  state_machine_->SetRaftSnapshotProgress(SnapshotPhase::None, 0);
   snapshot_building_ = false;
 }
 auto RaftNode::FinishSnapshotPublication() -> Operation {
@@ -1477,7 +1535,12 @@ auto RaftNode::ApplyCommitted() -> Operation {
     try {
       co_await Slow(
           [&] {
+            const auto slot = diagnostic_timings_
+                ? diagnostic_timings_->Begin(RaftDiagnosticTimings::Api::Apply, entry->index_,
+                                             entry->index_, entry->term_)
+                : 0;
             state_machine_->Apply(*entry);
+            if (diagnostic_timings_) diagnostic_timings_->End(RaftDiagnosticTimings::Api::Apply, slot);
             return true;
           },
           true);

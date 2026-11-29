@@ -100,7 +100,7 @@ class BufferPoolManager {
   auto FlushPage(page_id_t page_id) -> bool;
   void FlushAllPages();
   /** Bounded background preflush; does not evict hot pages. */
-  void FlushDirtyPages(size_t max_pages);
+  void FlushDirtyPages(size_t max_pages, const std::atomic<bool> *cancelled = nullptr);
   /** Owner excludes business mutation/retirement while capturing its boundary.
    * Copies only selected dirty resident pages, never waits for device IO. */
   auto CapturePages(const std::vector<page_id_t> &pages, size_t max_bytes) -> PageCapture;

@@ -25,6 +25,7 @@ struct ObjectLogStore::Cleaning {
   std::vector<std::byte> body_;
   uint64_t generation_, base_, object_{0};
   size_t first_;
+  size_t written_{0};
   Step step_{Step::Read};
 };
 ObjectLogStore::~ObjectLogStore() = default;
@@ -212,9 +213,21 @@ void ObjectLogStore::Replace(uint64_t from, const std::vector<ReplicatedLogEntry
   // replacements use new objects; old visible bytes remain immutable.
   if (!segments.empty() && keep == index_.size()) {
     auto &tail = segments.back();
-    if (tail.end_ + HEADER < storage_->options_.segment_bytes_ &&
-        storage_->storage_->Objects().Describe(storage_->Key(tail.object_)).size_ == tail.end_) {
-      pending.push_back({segments.size() - 1, {}, false});
+    if (tail.end_ + HEADER < storage_->options_.segment_bytes_) {
+      uint64_t size;
+      for (;;) {
+        try {
+          size = storage_->storage_->Objects().Describe(storage_->Key(tail.object_)).size_;
+          break;
+        } catch (const MetadataCommitBusy &) {
+          storage_->storage_->WaitForRetry();
+        } catch (const ObjectIOBusy &) {
+          storage_->storage_->WaitForRetry();
+        }
+      }
+      if (size == tail.end_) {
+        pending.push_back({segments.size() - 1, {}, false});
+      }
     }
   }
   for (size_t n = 0; n < entries.size(); ++n) {
@@ -372,17 +385,25 @@ auto ObjectLogStore::Maintain() -> bool {
     if (!segments_.empty()) {
       const auto &segment = segments_[clean_cursor_++ % segments_.size()];
       const auto key = storage_->Key(segment.object_);
-      const auto view = storage_->storage_->Objects();
-      auto dead = DeadSpan(view, key, 0, segment.begin_, storage_->options_.io_chunk_bytes_);
-      if (!dead) dead = DeadSpan(view, key, segment.end_, view.Describe(key).size_, storage_->options_.io_chunk_bytes_);
+      std::optional<ObjectMutation> dead;
+      {
+        const auto view = storage_->storage_->Objects();
+        dead = DeadSpan(view, key, 0, segment.begin_, storage_->options_.io_chunk_bytes_);
+        if (!dead) dead = DeadSpan(view, key, segment.end_, view.Describe(key).size_, storage_->options_.io_chunk_bytes_);
+      }
       if (dead) {
         // Retired prefix/suffix bytes are never republished. Append reuses an object only when its
         // length equals the published end; this Unmap keeps that length intact.
         // Thus a selected dead range cannot become a future append destination.
         lock.unlock();
         ProgressWork progress(true);
-        storage_->Commit({{std::move(*dead)}, {}});
-        return true;
+        const auto sub = storage_->TryCommitDetailed({{std::move(*dead)}, {}});
+        if (sub.result_ == RaftObjectStorage::TryCommitResult::Durable) return true;
+        if (sub.result_ == RaftObjectStorage::TryCommitResult::NotAdmitted ||
+            sub.result_ == RaftObjectStorage::TryCommitResult::SpaceUnavailable) {
+          return false;
+        }
+        std::rethrow_exception(sub.error_);
       }
     }
     cleaning_ = PlanCleaning();
@@ -396,7 +417,16 @@ auto ObjectLogStore::Maintain() -> bool {
     ProgressWork progress(true);
     auto controls = Controls(job.segments_, job.index_.size(), base_, base_term_);
     storage_->Check(controls);
-    storage_->Commit({{}, std::move(controls)});
+    const auto sub = storage_->TryCommitDetailed({{}, std::move(controls)});
+    if (sub.result_ == RaftObjectStorage::TryCommitResult::NotAdmitted) return false;
+    if (sub.result_ == RaftObjectStorage::TryCommitResult::SpaceUnavailable) {
+      job.step_ = Cleaning::Step::Retire;  // Abandon optional relocation without leaking staging body.
+      return true;
+    }
+    if (sub.result_ != RaftObjectStorage::TryCommitResult::Durable) {
+      cleaning_.reset();
+      std::rethrow_exception(sub.error_);
+    }
     segments_.swap(job.segments_);
     index_.swap(job.index_);
     ++generation_;
@@ -425,24 +455,36 @@ auto ObjectLogStore::Maintain() -> bool {
       job.step_ = Cleaning::Step::Create;
       break;
     }
-    case Cleaning::Step::Create:
-      job.object_ = storage_->Candidate(1);
-      job.segments_.back().object_ = job.object_;
-      for (size_t i = job.first_; i < job.index_.size(); ++i) job.index_[i].object_ = job.object_;
-      job.step_ = Cleaning::Step::Write;
+    case Cleaning::Step::Create: {
+      try {
+        const auto object = storage_->TryCandidate(1);
+        if (!object) return false;
+        job.object_ = *object;
+        job.segments_.back().object_ = job.object_;
+        for (size_t i = job.first_; i < job.index_.size(); ++i) job.index_[i].object_ = job.object_;
+        job.step_ = Cleaning::Step::Write;
+      } catch (...) {
+        cleaning_.reset();
+        throw;
+      }
       break;
+    }
     case Cleaning::Step::Write:
       try {
-        storage_->Append(job.object_, job.body_);  // At most one configured IO chunk.
+        const auto result = storage_->TryAppend(job.object_, job.body_, job.written_);
+        if (result != RaftObjectStorage::TryCommitResult::Durable) return false;
         job.step_ = Cleaning::Step::Publish;
       } catch (const AllocationError &e) {
         if (e.Code() != AllocationErrorCode::NoSpace) throw;
         job.step_ = Cleaning::Step::Retire;  // Optional relocation lacks staging space.
+      } catch (const MetadataError &e) {
+        if (e.Code() != MetadataErrorCode::ResourceUnavailable || !e.IsTransientSpace()) throw;
+        job.step_ = Cleaning::Step::Retire;  // Optional relocation lacks transient metadata/WAL space.
       }
       break;
     case Cleaning::Step::Retire: {
       ProgressWork progress(true);
-      if (job.object_ != 0) storage_->Commit({{}, {storage_->Own(job.object_, 1, 2)}});
+      if (job.object_ != 0) storage_->RetireOrDefer(job.object_, 1);
       cleaning_.reset();
       break;
     }

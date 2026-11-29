@@ -9,6 +9,7 @@
 #pragma once
 
 #include <cstddef>
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -99,7 +100,14 @@ class BusTubRaftStateMachine : public RaftStateMachine {
   auto RequestCheckpoint(uint64_t index, uint64_t term) -> bool;
   auto PollCheckpoint() -> uint64_t;
   void DrainCheckpoint();
+  void SetSnapshotDraining(bool draining) override;
+  void SetRaftSnapshotProgress(SnapshotPhase phase, uint64_t index) noexcept override {
+    raft_snapshot_progress_.Store(phase, index);
+  }
+  auto RaftSnapshotProgress() const noexcept -> SnapshotProgress { return raft_snapshot_progress_.Load(); }
+  auto CheckpointProgress() const noexcept -> SnapshotProgress { return checkpoint_progress_.Load(); }
   void WriteSnapshot(const SnapshotAppend &append) const override;
+  auto SupportsSharedSnapshot(const NodeStorage &storage, uint64_t index) const -> bool override;
   auto CaptureSharedSnapshot(NodeStorage &storage, uint64_t index, uint64_t term) -> SharedSnapshotWriter override;
   auto WriteSharedSnapshot(NodeStorage &storage, const ObjectKey &destination, uint64_t index, uint64_t term,
                            uint64_t limit) -> std::optional<SharedSnapshotResult> override;
@@ -143,7 +151,7 @@ class BusTubRaftStateMachine : public RaftStateMachine {
   void OpenLocalCheckpoint();
   void BuildLocalCheckpoint(uint64_t index, uint64_t term);
   auto CaptureCheckpoint(uint64_t index, uint64_t term, bool exact) -> std::shared_ptr<CapturedCheckpoint>;
-  auto BuildCheckpoint(CapturedCheckpoint &captured) -> std::shared_ptr<ObjectPageStorage>;
+  auto BuildCheckpoint(CapturedCheckpoint &captured, bool raft_snapshot) -> std::shared_ptr<ObjectPageStorage>;
   auto WriteCapturedSnapshot(CapturedCheckpoint &captured, NodeStorage &storage, const ObjectKey &destination,
                              uint64_t limit) -> SharedSnapshotResult;
   auto BuildSnapshotState(const SnapshotInput &payload, uint64_t index, const std::filesystem::path &directory)
@@ -166,6 +174,9 @@ class BusTubRaftStateMachine : public RaftStateMachine {
   // Serializes checkpoint publication/retirement with acquisition of shared
   // snapshot references. Business Apply does not take this mutex.
   std::mutex checkpoint_build_mutex_;
+  std::atomic<bool> snapshot_draining_{false};
+  AtomicSnapshotProgress raft_snapshot_progress_;
+  AtomicSnapshotProgress checkpoint_progress_;
   mutable uint64_t next_generation_{0};
   std::filesystem::path active_directory_;
   std::shared_ptr<WorkingState> state_;
