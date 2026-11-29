@@ -169,6 +169,9 @@ class ObjectLogStoreTestPeer {
 };
 class RaftNodeTestPeer {
  public:
+  static void Transport(RaftNode &node, std::shared_ptr<RaftTransport> transport) {
+    node.transport_ = std::move(transport);
+  }
   static auto IncomingDelta(RaftNode &node) -> bool { return node.incoming_delta_.has_value(); }
   static auto Snapshots(RaftNode &node) -> SnapshotStore & { return *node.snapshot_store_; }
   static void ThrowingPoll(RaftNode &node) {
@@ -187,6 +190,10 @@ class RaftNodeTestPeer {
 };
 class DistributedNodeTestPeer {
  public:
+  static void Transport(DistributedNode &node, std::shared_ptr<RaftTransport> transport) {
+    std::lock_guard lock(node.mutex_);
+    RaftNodeTestPeer::Transport(*node.raft_node_, std::move(transport));
+  }
   static void Receive(DistributedNode &node, const RaftMessage &message) {
     std::lock_guard lock(node.mutex_);
     node.raft_node_->Receive(2, message);
@@ -3765,6 +3772,102 @@ TEST(FinalPerformanceTest, S2ReceiveProtocolNacksButStorageErrorsKeepSessionAndF
     }
     storage->Close();
   }
+}
+
+TEST(FinalPerformanceTest, S2FullSnapshotReceiveQuotaFullNacksWithoutFailStopAndRetriesAfterCollect) {
+  RetirementFixture f;
+  f.config.deployment_.raft_.max_owned_objects_ = 1;
+  {
+    auto storage = OpenStorage(f);
+    RaftObjectStorage::Create(storage, f.config.deployment_.space_, f.config.deployment_.raft_);
+    storage->Close();
+  }
+  auto node = DistributedNode::Open(RetirementNodeConfig(f));
+  auto storage = DistributedNodeTestPeer::Storage(*node);
+  auto objects = DistributedNodeTestPeer::Objects(*node);
+  auto &receiver = DistributedNodeTestPeer::Snapshots(*node);
+  auto transport = std::make_shared<InMemoryRaftTransport>();
+  DistributedNodeTestPeer::Transport(*node, transport);
+
+  auto files = std::make_shared<PosixDurableStorage>();
+  auto directory = NodeDirectory::Open(f.root / "source", files);
+  const auto created = storage->CreateObjectSpace(storage->Objects());
+  Durable(created.result_);
+  const ObjectPageDeployment deployment{storage, {256, {*created.space_, 5}}, f.config.deployment_.pages_->cache_};
+  auto source = BusTubRaftStateMachine::OpenObjectPages(directory.get(), files, 64, deployment);
+  ApplySql(*source, 1, "CREATE TABLE t(id int PRIMARY KEY, v int);");
+  ApplySql(*source, 2, "INSERT INTO t VALUES (1, 10);");
+  std::vector<std::byte> bytes;
+  source->WriteSnapshot([&](const auto &part) { bytes.insert(bytes.end(), part.begin(), part.end()); });
+  ASSERT_GT(bytes.size(), 1U);
+  const auto middle = bytes.size() / 2;
+  SnapshotChunk chunk{"quota-full", 2, 3, 0, bytes.size(), Crc32c(bytes), false,
+                      {bytes.begin(), bytes.begin() + middle}};
+
+  node->Start();
+  storage->SetStoreMaintenance({});  // Keep quota full until the explicit Collect below.
+  const auto retired = RaftObjectStorageTestPeer::Candidate(*objects);
+  RaftObjectStorageTestPeer::Retire(*objects, retired);
+  ASSERT_EQ(RaftObjectStorageTestPeer::Owned(*objects), f.config.deployment_.raft_.max_owned_objects_);
+  ASSERT_FALSE(objects->HasCandidateBudget());
+  const auto next_object = RaftObjectStorageTestPeer::NextObject(*objects);
+  auto send = [&](const SnapshotChunk &part, uint64_t request) {
+    DistributedNodeTestPeer::Receive(*node, S2Request(part, request));
+    ASSERT_TRUE(AwaitRetirement([&] { return DistributedNodeTestPeer::Idle(*node); }));
+  };
+  auto healthy = [&] {
+    EXPECT_TRUE(node->IsRunning());
+    EXPECT_FALSE(DistributedNodeTestPeer::ProtocolStopped(*node));
+    EXPECT_FALSE(DistributedNodeTestPeer::FatalError(*node));
+    EXPECT_FALSE(RaftObjectStorageTestPeer::RecordedError(*objects));
+    EXPECT_FALSE(storage->State().error_);
+    EXPECT_FALSE(storage->State().object_error_);
+    EXPECT_EQ(node->HandleRequest(ClientStatusRequestV1{1}).status_, ClientResponseStatus::OK);
+  };
+  auto response = [&](uint64_t request, bool success, bool complete, uint64_t match, uint64_t next) {
+    const auto replies = transport->TakeAll();
+    ASSERT_EQ(replies.size(), 1U);
+    EXPECT_EQ(replies.front().to_, 2U);
+    ASSERT_TRUE(std::holds_alternative<InstallSnapshotResponse>(replies.front().message_));
+    const auto &reply = std::get<InstallSnapshotResponse>(replies.front().message_);
+    EXPECT_EQ(reply.term_, 3U);
+    EXPECT_EQ(reply.request_id_, request);
+    EXPECT_EQ(reply.success_, success);
+    EXPECT_FALSE(reply.stale_);
+    EXPECT_EQ(reply.complete_, complete);
+    EXPECT_EQ(reply.match_index_, match);
+    EXPECT_EQ(reply.next_offset_, next);
+  };
+  send(chunk, 1);
+  response(1, false, false, 0, 0);
+  healthy();
+  EXPECT_FALSE(DistributedNodeTestPeer::IncomingDelta(*node));
+  EXPECT_FALSE(SnapshotStoreTestPeer::Receiving(receiver));
+  EXPECT_EQ(RaftObjectStorageTestPeer::NextObject(*objects), next_object);
+  EXPECT_EQ(RaftObjectStorageTestPeer::Owned(*objects), f.config.deployment_.raft_.max_owned_objects_);
+  EXPECT_EQ(node->HandleRequest(ClientStatusRequestV1{1}).published_applied_index_, 0U);
+
+  ASSERT_EQ(CollectRemoved(*objects, 1), 1U);
+  ExpectRemoved(*storage, f.config.deployment_.space_, retired);
+  ASSERT_TRUE(objects->HasCandidateBudget());
+  send(chunk, 2);
+  response(2, true, false, 0, middle);
+  ASSERT_TRUE(SnapshotStoreTestPeer::Receiving(receiver));
+  chunk.offset_ = middle;
+  chunk.data_.assign(bytes.begin() + middle, bytes.end());
+  chunk.done_ = true;
+  send(chunk, 3);
+  response(3, true, true, 2, 0);
+  healthy();
+  EXPECT_FALSE(SnapshotStoreTestPeer::Receiving(receiver));
+  EXPECT_EQ(node->HandleRequest(ClientStatusRequestV1{1}).published_applied_index_, 2U);
+  ASSERT_TRUE(receiver.Latest());
+  EXPECT_EQ(receiver.Latest()->snapshot_id_, chunk.snapshot_id_);
+  EXPECT_EQ(receiver.Input(*receiver.Latest()).Read(0, bytes.size()), bytes);
+  const auto read = node->HandleRequest(ClientReadRequestV1{2, ClientReadConsistency::STALE, "SELECT v FROM t;"});
+  ASSERT_EQ(read.status_, ClientResponseStatus::OK);
+  EXPECT_EQ(ClientQueryResultCodec::Decode(read.payload_).rows_, (std::vector<std::vector<std::string>>{{"10"}}));
+  node->Stop();
 }
 
 TEST(FinalPerformanceTest, S2FinishDeltaStopStartUnderRealPressureRestartsAndReclaimsBothObjects) {

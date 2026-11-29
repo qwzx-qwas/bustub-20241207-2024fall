@@ -930,6 +930,12 @@ auto RaftNode::Handle(NodeId from, const InstallSnapshotRequest &request) -> Ope
                                           request.payload_checksum_, request.done_, request.data_,
                                           request.delta_session_, request.reuse_});
     });
+  } catch (const ObjectOwnershipQuotaBusy &) {
+    // Stage cancelled the old download before rejecting the new candidate,
+    // without submitting it. Leave cleanup to GC and let the leader retry.
+    incoming_delta_.reset();
+    Send(from, InstallSnapshotResponse{hard_state_.current_term_, request.request_id_, false, false, false, 0, 0});
+    co_return;
   } catch (const ObjectRetryCancelled &) {
     if (!draining_) throw;
     cancelled = true;
