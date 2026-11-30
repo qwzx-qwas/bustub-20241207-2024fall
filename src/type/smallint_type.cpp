@@ -77,7 +77,7 @@ auto SmallintType::Add(const Value &left, const Value &right) const -> Value {
 
   SMALLINT_MODIFY_FUNC(AddValue, +);
 
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto SmallintType::Subtract(const Value &left, const Value &right) const -> Value {
@@ -89,7 +89,7 @@ auto SmallintType::Subtract(const Value &left, const Value &right) const -> Valu
 
   SMALLINT_MODIFY_FUNC(SubtractValue, -);
 
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto SmallintType::Multiply(const Value &left, const Value &right) const -> Value {
@@ -101,7 +101,7 @@ auto SmallintType::Multiply(const Value &left, const Value &right) const -> Valu
 
   SMALLINT_MODIFY_FUNC(MultiplyValue, *);
 
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto SmallintType::Divide(const Value &left, const Value &right) const -> Value {
@@ -117,7 +117,7 @@ auto SmallintType::Divide(const Value &left, const Value &right) const -> Value 
 
   SMALLINT_MODIFY_FUNC(DivideValue, /);
 
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto SmallintType::Modulo(const Value &left, const Value &right) const -> Value {
@@ -149,7 +149,7 @@ auto SmallintType::Modulo(const Value &left, const Value &right) const -> Value 
     default:
       break;
   }
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto SmallintType::Sqrt(const Value &val) const -> Value {
@@ -179,7 +179,7 @@ auto SmallintType::OperateNull(const Value &left __attribute__((unused)), const 
       break;
   }
 
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto SmallintType::CompareEquals(const Value &left, const Value &right) const -> CmpBool {
@@ -192,7 +192,7 @@ auto SmallintType::CompareEquals(const Value &left, const Value &right) const ->
 
   SMALLINT_COMPARE_FUNC(==);  // NOLINT
 
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto SmallintType::CompareNotEquals(const Value &left, const Value &right) const -> CmpBool {
@@ -204,7 +204,7 @@ auto SmallintType::CompareNotEquals(const Value &left, const Value &right) const
 
   SMALLINT_COMPARE_FUNC(!=);  // NOLINT
 
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto SmallintType::CompareLessThan(const Value &left, const Value &right) const -> CmpBool {
@@ -216,7 +216,7 @@ auto SmallintType::CompareLessThan(const Value &left, const Value &right) const 
 
   SMALLINT_COMPARE_FUNC(<);  // NOLINT
 
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto SmallintType::CompareLessThanEquals(const Value &left, const Value &right) const -> CmpBool {
@@ -228,7 +228,7 @@ auto SmallintType::CompareLessThanEquals(const Value &left, const Value &right) 
 
   SMALLINT_COMPARE_FUNC(<=);  // NOLINT
 
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto SmallintType::CompareGreaterThan(const Value &left, const Value &right) const -> CmpBool {
@@ -240,7 +240,7 @@ auto SmallintType::CompareGreaterThan(const Value &left, const Value &right) con
 
   SMALLINT_COMPARE_FUNC(>);  // NOLINT
 
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto SmallintType::CompareGreaterThanEquals(const Value &left, const Value &right) const -> CmpBool {
@@ -252,7 +252,7 @@ auto SmallintType::CompareGreaterThanEquals(const Value &left, const Value &righ
 
   SMALLINT_COMPARE_FUNC(>=);  // NOLINT
 
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto SmallintType::ToString(const Value &val) const -> std::string {
@@ -281,7 +281,7 @@ auto SmallintType::ToString(const Value &val) const -> std::string {
     default:
       break;
   }
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 void SmallintType::SerializeTo(const Value &val, char *storage) const {
@@ -300,7 +300,7 @@ auto SmallintType::Copy(const Value &val) const -> Value {
 
   return {TypeId::SMALLINT, val.value_.smallint_};
 
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto SmallintType::CastAs(const Value &val, const TypeId type_id) const -> Value {
@@ -347,6 +347,6 @@ auto SmallintType::CastAs(const Value &val, const TypeId type_id) const -> Value
     default:
       break;
   }
-  throw Exception("smallint is not coercable to " + Type::TypeIdToString(type_id));
+  throw Exception(ExceptionType::CONVERSION, "smallint is not coercable to " + Type::TypeIdToString(type_id));
 }
 }  // namespace bustub

@@ -84,7 +84,7 @@ auto Binder::BindColumnDefinition(duckdb_libpgquery::PGColumnDef *cdef) -> Colum
   if (name == "varchar") {
     auto exprs = BindExpressionList(cdef->typeName->typmods);
     if (exprs.size() != 1) {
-      throw bustub::Exception("should specify max length for varchar field");
+      throw bustub::Exception(ExceptionType::SQL_INPUT, "should specify max length for varchar field");
     }
     const auto &varchar_max_length_val = dynamic_cast<const BoundConstant &>(*exprs[0]);
     uint32_t varchar_max_length = std::stoi(varchar_max_length_val.ToString());
@@ -94,7 +94,7 @@ auto Binder::BindColumnDefinition(duckdb_libpgquery::PGColumnDef *cdef) -> Colum
   if (name == "vector") {
     auto exprs = BindExpressionList(cdef->typeName->typmods);
     if (exprs.size() != 1) {
-      throw bustub::Exception("should specify vector length");
+      throw bustub::Exception(ExceptionType::SQL_INPUT, "should specify vector length");
     }
     const auto &vector_length_val = dynamic_cast<const BoundConstant &>(*exprs[0]);
     uint32_t vector_length = std::stoi(vector_length_val.ToString());
@@ -163,7 +163,7 @@ auto Binder::BindCreate(duckdb_libpgquery::PGCreateStmt *pg_stmt) -> std::unique
   }
 
   if (column_count == 0) {
-    throw bustub::Exception("should have at least 1 column");
+    throw bustub::Exception(ExceptionType::SQL_INPUT, "should have at least 1 column");
   }
 
   return std::make_unique<CreateStatement>(std::move(table), std::move(columns), std::move(pk));

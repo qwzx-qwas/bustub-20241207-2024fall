@@ -18,6 +18,7 @@
 #include <type_traits>
 #include <utility>
 
+#include "distributed/sql_request_error.h"
 #include "raft/object_storage.h"
 #include "snapshot_tasks.h"
 #include "storage/disk/node_storage.h"
@@ -211,6 +212,8 @@ void RaftNode::Drain() {
   storage_tasks_->Drain();
   if (snapshot_tasks_) snapshot_tasks_->Drain();
   state_machine_->DrainCheckpoint();
+  // The owner has released its accepted request window before draining.
+  proposal_results_.clear();
 }
 
 void RaftNode::HeartbeatWhileBusy() {
@@ -511,7 +514,7 @@ auto RaftNode::BecomeLeader() -> Operation {
     throw std::runtime_error("only a Candidate can become Leader");
   }
   role_ = RaftRole::LEADER;
-  proposal_errors_.clear();  // Reused log indexes must not inherit a prior term's rejection.
+  proposal_results_.clear();  // Old-term callers are completed as NOT_LEADER.
   leader_id_ = config_.node_id_;
   next_index_.clear();
   match_index_.clear();
@@ -1104,46 +1107,77 @@ auto RaftNode::Handle(NodeId from, const InstallSnapshotResponse &response) -> O
   co_return;
 }
 
-auto RaftNode::Propose(EntryType type, std::vector<std::byte> payload) -> std::optional<uint64_t> {
+auto RaftNode::Propose(EntryType type, std::vector<std::byte> payload, uint64_t *attempt_id)
+    -> std::optional<uint64_t> {
   std::vector<ReplicatedLogEntry> entries;
   entries.push_back({1, 0, 0, type, std::move(payload)});
-  return ProposeBatch(entries);
+  auto attempt = ProposeBatch(entries);
+  if (!attempt) return std::nullopt;
+  if (attempt_id) *attempt_id = attempt->attempt_id_;
+  return attempt->first_index_;
 }
 
-auto RaftNode::ProposeBatch(std::vector<ReplicatedLogEntry> &entries) -> std::optional<uint64_t> {
+auto RaftNode::ProposeBatch(std::vector<ReplicatedLogEntry> &entries) -> std::optional<ProposalAttempt> {
   if (!LeaderReady() || Busy()) return std::nullopt;
   if (entries.empty() || entries.size() > config_.append_batch_entries_)
     throw std::invalid_argument("invalid proposal batch size");
-  const auto first = durable_tip_ + 1;
+  if (next_attempt_id_ == std::numeric_limits<uint64_t>::max())
+    throw std::overflow_error("proposal attempt identity exhausted");
+  const ProposalAttempt attempt{++next_attempt_id_, durable_tip_ + 1};
   for (size_t n = 0; n < entries.size(); ++n) {
-    entries[n].index_ = first + n;
+    entries[n].index_ = attempt.first_index_ + n;
     entries[n].term_ = hard_state_.current_term_;
   }
-  Start(RunProposal(std::move(entries)));
-  return first;
+  Start(RunProposal(attempt.attempt_id_, std::move(entries)));
+  return attempt;
 }
 
-auto RaftNode::TakeProposalError(uint64_t index) -> std::exception_ptr {
-  auto found = proposal_errors_.find(index);
-  if (found == proposal_errors_.end()) return {};
-  auto error = found->second;
-  proposal_errors_.erase(found);
-  return error;
+auto RaftNode::TakeProposalResult(uint64_t attempt_id, size_t offset) -> std::optional<ProposalEntryResult> {
+  auto attempt = proposal_results_.find(attempt_id);
+  if (attempt == proposal_results_.end()) return std::nullopt;
+  auto entry = attempt->second.find(offset);
+  if (entry == attempt->second.end()) return std::nullopt;
+  auto result = entry->second;
+  attempt->second.erase(entry);
+  if (attempt->second.empty()) proposal_results_.erase(attempt);
+  return result;
 }
 
-auto RaftNode::RunProposal(std::vector<ReplicatedLogEntry> entries) -> Operation {
+auto RaftNode::RunProposal(uint64_t attempt_id, std::vector<ReplicatedLogEntry> entries) -> Operation {
+  std::vector<std::exception_ptr> refusals(entries.size());
+  size_t prefix = 0;
   try {
-    co_await Slow(
+    prefix = co_await Slow(
         [&] {
-          for (const auto &entry : entries) state_machine_->ValidateProposalPayload(entry.type_, entry.payload_);
-          return true;
+          const auto independent = state_machine_->IndependentProposalPrefix(entries);
+          if (independent == 0 || independent > entries.size())
+            throw std::logic_error("invalid independent proposal prefix");
+          for (size_t n = 0; n < independent; ++n) {
+            try {
+              state_machine_->ValidateProposalPayload(entries[n].type_, entries[n].payload_);
+            } catch (const SqlRequestError &) {
+              refusals[n] = std::current_exception();
+            }
+          }
+          return independent;
         },
         true);
   } catch (...) {
-    for (const auto &entry : entries) proposal_errors_[entry.index_] = std::current_exception();
-    co_return;  // Reject the complete batch before changing storage.
+    FailStop();
+    throw;  // Internal/storage errors must reach the production fatal boundary.
   }
-  if (!LeaderReady() || observed_term_ != entries.front().term_) co_return;
+  const bool refused =
+      std::any_of(refusals.begin(), refusals.end(), [](const auto &error) { return error != nullptr; });
+  const bool current = LeaderReady() && observed_term_ == entries.front().term_;
+  for (size_t n = 0; n < entries.size(); ++n) {
+    if (refused || !current || n >= prefix) {
+      proposal_results_[attempt_id].emplace(
+          n, ProposalEntryResult{refusals[n] ? ProposalEntryStatus::Rejected : ProposalEntryStatus::Retryable,
+                                 refusals[n]});
+    }
+  }
+  if (refused || !current) co_return;
+  entries.resize(prefix);
   co_await AppendLogDurably(entries);
   match_index_[config_.node_id_] = entries.back().index_;
   next_index_[config_.node_id_] = entries.back().index_ + 1;

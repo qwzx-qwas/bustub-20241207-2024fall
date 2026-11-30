@@ -32,7 +32,7 @@ auto Planner::PlanInsert(const InsertStatement &statement) -> AbstractPlanNodeRe
   const auto &table_schema = statement.table_->schema_.GetColumns();
   const auto &child_schema = select->OutputSchema().GetColumns();
   if (table_schema.size() != child_schema.size()) {
-    throw bustub::Exception("table schema mismatch");
+    throw bustub::Exception(ExceptionType::SQL_INPUT, "table schema mismatch");
   }
 
   std::vector<AbstractExpressionRef> coerced_columns;
@@ -44,7 +44,7 @@ auto Planner::PlanInsert(const InsertStatement &statement) -> AbstractPlanNodeRe
     AbstractExpressionRef value = std::make_shared<ColumnValueExpression>(0, column_idx, source);
     if (target.GetType() != source.GetType()) {
       if (!Type::GetInstance(target.GetType())->IsCoercableFrom(source.GetType())) {
-        throw bustub::Exception("table schema mismatch");
+        throw bustub::Exception(ExceptionType::SQL_INPUT, "table schema mismatch");
       }
       value = std::make_shared<TypeCastExpression>(std::move(value), target);
       needs_coercion = true;
@@ -88,7 +88,7 @@ auto Planner::PlanUpdate(const UpdateStatement &statement) -> AbstractPlanNodeRe
     const auto source_type = target_abstract_expr->GetReturnType().GetType();
     if (target.GetType() != source_type) {
       if (!Type::GetInstance(target.GetType())->IsCoercableFrom(source_type)) {
-        throw bustub::Exception("table schema mismatch");
+        throw bustub::Exception(ExceptionType::SQL_INPUT, "table schema mismatch");
       }
       target_abstract_expr = std::make_shared<TypeCastExpression>(std::move(target_abstract_expr), target);
     }

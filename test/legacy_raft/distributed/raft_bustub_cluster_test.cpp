@@ -268,4 +268,63 @@ TEST(RaftBusTubClusterTest, AmbiguousCommitNotificationLossStillRestoresExactOnc
   EXPECT_EQ(row->second.GetValue(&catalog.tables_[0].schema_, 1).GetAs<int32_t>(), 17);
 }
 
+TEST(RaftBusTubClusterTest, ConflictingBatchMemberRetriesAndCanCommitAfterPredecessorIsLost) {
+  ThreeNodeBusTubCluster cluster("batch-conflict-failover");
+  cluster.Elect(1, 100);
+  cluster.Submit(1, "CREATE TABLE batch_keys(id int PRIMARY KEY);", 1, 1);
+  auto prepare = [&](uint64_t client) {
+    const std::string sql = "INSERT INTO batch_keys VALUES (1);";
+    return cluster.Machine(1).PrepareSql(sql, client, 1, ComputeWriteIntentFingerprintV1(sql));
+  };
+  const auto w1 = prepare(2);
+  const auto w2 = prepare(3);
+  std::vector<ReplicatedLogEntry> entries{{1, 0, 0, EntryType::COMMAND_BATCH, CommandBatchCodec::Encode(w1)},
+                                          {1, 0, 0, EntryType::COMMAND_BATCH, CommandBatchCodec::Encode(w2)}};
+  const auto base = cluster.Node(1).PublishedAppliedIndex();
+  cluster.PartitionNodeOne(true);
+  const auto attempt = cluster.Node(1).ProposeBatch(entries);
+  ASSERT_TRUE(attempt);
+  cluster.Node(1).AwaitIdle();
+  EXPECT_EQ(cluster.Node(1).LastLogIndex(), base + 1);
+  EXPECT_EQ(cluster.Node(1).PublishedAppliedIndex(), base);
+  EXPECT_FALSE(cluster.Node(1).TakeProposalResult(attempt->attempt_id_, 0));
+  const auto deferred = cluster.Node(1).TakeProposalResult(attempt->attempt_id_, 1);
+  ASSERT_TRUE(deferred);
+  EXPECT_EQ(deferred->status_, ProposalEntryStatus::Retryable);
+  EXPECT_FALSE(deferred->error_);
+  EXPECT_FALSE(cluster.Machine(1).GetLastResponse(3));
+  // The predecessor never reaches a quorum. W2 must still be free to succeed.
+  cluster.Elect(2, 1000);
+  const auto result = cluster.Submit(2, "INSERT INTO batch_keys VALUES (1);", 3, 1);
+  EXPECT_EQ(WriteResponseCodec::Decode(result).status_, WriteStatus::COMMITTED);
+  cluster.PartitionNodeOne(false);
+  cluster.Node(2).Tick(1100);
+  cluster.Transport().DeliverAll();
+  EXPECT_FALSE(cluster.Machine(1).GetLastResponse(2));
+  EXPECT_EQ(cluster.Machine(1).GetLastResponse(3), std::optional<std::vector<std::byte>>(result));
+}
+
+TEST(RaftBusTubClusterTest, SessionAndCatalogDependenciesOnlyDeferLaterMembers) {
+  ThreeNodeBusTubCluster cluster("batch-dependencies");
+  cluster.Elect(1, 100);
+  const std::string sql = "CREATE TABLE dependency(id int PRIMARY KEY);";
+  const auto ddl = cluster.Machine(1).PrepareSql(sql, 5, 1, ComputeWriteIntentFingerprintV1(sql));
+  std::vector<ReplicatedLogEntry> same_session{{1, 0, 0, EntryType::COMMAND_BATCH, CommandBatchCodec::Encode(ddl)},
+                                               {1, 0, 0, EntryType::COMMAND_BATCH, CommandBatchCodec::Encode(ddl)}};
+  auto other = ddl;
+  other.client_id_ = 6;
+  auto different_session = same_session;
+  different_session[1].payload_ = CommandBatchCodec::Encode(other);
+  EXPECT_EQ(cluster.Machine(1).IndependentProposalPrefix(same_session), 1);
+  EXPECT_EQ(cluster.Machine(1).IndependentProposalPrefix(different_session), 1);
+  const auto attempt = cluster.Node(1).ProposeBatch(same_session);
+  ASSERT_TRUE(attempt);
+  cluster.Node(1).AwaitIdle();
+  auto deferred = cluster.Node(1).TakeProposalResult(attempt->attempt_id_, 1);
+  ASSERT_TRUE(deferred);
+  EXPECT_EQ(deferred->status_, ProposalEntryStatus::Retryable);
+  cluster.Transport().DeliverAll();
+  EXPECT_EQ(WriteResponseCodec::Decode(*cluster.Machine(1).GetLastResponse(5)).status_, WriteStatus::COMMITTED);
+}
+
 }  // namespace bustub

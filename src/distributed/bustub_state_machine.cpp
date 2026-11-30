@@ -19,6 +19,19 @@
 #include "distributed/row_validation.h"
 
 namespace bustub {
+namespace {
+// This validator only inspects a supplied definition; it never reads storage.
+void ValidateProposalIndex(const CatalogSnapshotIndex &index, const Schema &schema) {
+  try {
+    ValidateReplicatedIndexV1(index, schema);
+  } catch (const Exception &e) {
+    if (e.GetType() == ExceptionType::OUT_OF_MEMORY) throw;
+    throw SqlRequestError(e.what());
+  } catch (const std::runtime_error &e) {
+    throw SqlRequestError(e.what());
+  }
+}
+}  // namespace
 
 BusTubStateMachine::BusTubStateMachine(Catalog *catalog, SessionTable *sessions, StateVisibilityLatch *visibility,
                                        uint64_t snapshot_index)
@@ -38,21 +51,25 @@ void BusTubStateMachine::ValidateProposal(const TransactionCommandBatch &batch) 
     throw std::runtime_error("BusTub state machine is fail-stopped");
   }
   if (batch.session_action_ >= SessionAction::ACK) {
-    sessions_->ValidateControl(batch.client_id_, batch.acknowledged_through_,
-                               batch.session_action_ == SessionAction::CLOSE);
+    try {
+      sessions_->ValidateControl(batch.client_id_, batch.acknowledged_through_,
+                                 batch.session_action_ == SessionAction::CLOSE);
+    } catch (const std::invalid_argument &e) {
+      throw SqlRequestError(e.what());
+    }
     return;
   }
   const auto disposition =
       sessions_->Classify(batch.client_id_, batch.request_id_, batch.request_fingerprint_, batch.format_version_ == 3);
   if (disposition == RequestDisposition::PAYLOAD_MISMATCH) {
-    throw std::runtime_error("proposal payload does not match request identity");
+    throw SqlRequestError("proposal payload does not match request identity");
   }
   if (disposition != RequestDisposition::NEW_REQUEST) {
-    throw std::runtime_error("proposal session request is not the next new request");
+    throw SqlRequestError("proposal session request is not the next new request");
   }
   if (batch.session_action_ == SessionAction::REJECT) return;
   if (catalog_->GetSchemaEpoch() != batch.expected_start_schema_epoch_) {
-    throw std::runtime_error("proposal schema epoch mismatch");
+    throw SqlRequestError("proposal schema epoch mismatch");
   }
   for (const auto &command : batch.commands_) {
     std::visit(
@@ -62,49 +79,58 @@ void BusTubStateMachine::ValidateProposal(const TransactionCommandBatch &batch) 
             if (value.table_oid_ != catalog_->GetNextTableOid() ||
                 value.primary_index_oid_ != catalog_->GetNextIndexOid() ||
                 catalog_->GetTable(value.table_name_) != nullptr) {
-              throw std::runtime_error("proposal CREATE TABLE name or OID is unavailable");
+              throw SqlRequestError("proposal CREATE TABLE name or OID is unavailable");
             }
-            const auto schema = DecodeSchema(value.columns_);
+            const auto schema = [&] {
+              try {
+                return DecodeSchema(value.columns_);
+              } catch (const Exception &e) {
+                if (e.GetType() == ExceptionType::OUT_OF_MEMORY) throw;
+                throw SqlRequestError(e.what());
+              } catch (const std::runtime_error &e) {
+                throw SqlRequestError(e.what());
+              }
+            }();
             if (value.primary_key_.column_oid_ >= schema.GetColumnCount() ||
                 value.primary_key_.codec_version_ != PrimaryKeyCodecV1::FORMAT_VERSION ||
                 schema.GetColumn(value.primary_key_.column_oid_).GetType() != value.primary_key_.type_ ||
                 value.columns_[value.primary_key_.column_oid_].nullable_ ||
                 !PrimaryKeyCodecV1::IsSupported(value.primary_key_.type_)) {
-              throw std::runtime_error("UNSUPPORTED_REPLICATED_PRIMARY_KEY");
+              throw SqlRequestError("UNSUPPORTED_REPLICATED_PRIMARY_KEY");
             }
-            ValidateReplicatedIndexV1({value.primary_index_oid_,
-                                       value.table_oid_,
-                                       "__candidate_primary",
-                                       {value.primary_key_.column_oid_},
-                                       IndexType::BPlusTreeIndex,
-                                       IndexConstraintKind::PRIMARY_KEY},
-                                      schema);
+            ValidateProposalIndex({value.primary_index_oid_,
+                                   value.table_oid_,
+                                   "__candidate_primary",
+                                   {value.primary_key_.column_oid_},
+                                   IndexType::BPlusTreeIndex,
+                                   IndexConstraintKind::PRIMARY_KEY},
+                                  schema);
           } else if constexpr (std::is_same_v<T, CreateIndexCommand>) {  // NOLINT(readability/braces)
             const auto table = catalog_->GetTable(value.table_oid_);
             if (value.index_oid_ != catalog_->GetNextIndexOid() || table == nullptr ||
                 catalog_->GetIndex(value.index_name_, value.table_oid_) != nullptr || value.key_columns_.empty() ||
                 value.constraint_kind_ != IndexConstraintKind::NON_UNIQUE_SECONDARY) {
-              throw std::runtime_error("proposal CREATE INDEX is invalid or requires deferred uniqueness");
+              throw SqlRequestError("proposal CREATE INDEX is invalid or requires deferred uniqueness");
             }
             for (const auto column : value.key_columns_) {
               if (column >= table->schema_.GetColumnCount()) {
-                throw std::runtime_error("proposal CREATE INDEX references an invalid column");
+                throw SqlRequestError("proposal CREATE INDEX references an invalid column");
               }
             }
-            ValidateReplicatedIndexV1({value.index_oid_, value.table_oid_, value.index_name_, value.key_columns_,
-                                       value.index_type_, value.constraint_kind_},
-                                      table->schema_);
+            ValidateProposalIndex({value.index_oid_, value.table_oid_, value.index_name_, value.key_columns_,
+                                   value.index_type_, value.constraint_kind_},
+                                  table->schema_);
             ValidateIndexBuildRows(*table, {value.index_oid_, value.table_oid_, value.index_name_, value.key_columns_,
                                             value.index_type_, value.constraint_kind_});
           } else {
             const auto row = LocateRow(value.table_oid_, value.primary_key_);
             if constexpr (std::is_same_v<T, InsertRowCommand>) {
               if (row.has_value()) {
-                throw std::runtime_error("proposal INSERT primary key already exists");
+                throw SqlRequestError("proposal INSERT primary key already exists");
               }
               const auto table = catalog_->GetTable(value.table_oid_);
               if (table == nullptr) {
-                throw std::runtime_error("proposal INSERT references a missing table");
+                throw SqlRequestError("proposal INSERT references a missing table");
               }
               const auto tuple = TupleCodecV1::Decode(value.complete_tuple_, table->schema_);
               ValidateRowForWrite(tuple, table->schema_, catalog_->GetTableIndexes(table->name_));
@@ -113,7 +139,7 @@ void BusTubStateMachine::ValidateProposal(const TransactionCommandBatch &batch) 
               if (!row.has_value() || row->meta_.ts_ < 0 ||
                   static_cast<uint64_t>(row->meta_.ts_) != value.expected_old_commit_ts_ ||
                   TupleCodecV1::Encode(row->tuple_, row->table_->schema_) != value.expected_old_tuple_) {
-                throw std::runtime_error("proposal mutation old-row precondition mismatch");
+                throw SqlRequestError("proposal mutation old-row precondition mismatch");
               }
               if constexpr (std::is_same_v<T, UpdateRowCommand>) {
                 const auto tuple = TupleCodecV1::Decode(value.complete_new_tuple_, row->table_->schema_);
@@ -224,6 +250,9 @@ auto BusTubStateMachine::DecodeSchema(const std::vector<ReplicatedColumnDefiniti
   std::vector<Column> decoded;
   decoded.reserve(columns.size());
   for (const auto &column : columns) {
+    if (column.type_ <= TypeId::INVALID || column.type_ > TypeId::VECTOR) {
+      throw std::runtime_error("invalid replicated column type");
+    }
     if (column.name_.empty() || !names.insert(column.name_).second) {
       throw std::runtime_error("invalid or duplicate replicated column name");
     }
@@ -331,6 +360,7 @@ auto BusTubStateMachine::ValidateTableKey(const std::shared_ptr<TableInfo> &tabl
 auto BusTubStateMachine::LocateRow(table_oid_t table_oid, const EncodedPrimaryKeyV1 &primary_key) const
     -> std::optional<LocatedRow> {
   const auto table = catalog_->GetTable(table_oid);
+  if (table == nullptr) throw SqlRequestError("proposal row references a missing table");
   const auto primary = ValidateTableKey(table, primary_key);
   Tuple key_tuple({PrimaryKeyCodecV1::Decode(primary_key)}, &primary->key_schema_);
   if (key_tuple.GetLength() > primary->key_size_) {

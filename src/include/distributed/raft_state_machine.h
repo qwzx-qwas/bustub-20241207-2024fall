@@ -160,6 +160,7 @@ class BusTubRaftStateMachine : public RaftStateMachine {
   auto ClassifyRequest(uint64_t client_id, uint64_t request_id, const RequestFingerprintV1 &request_fingerprint,
                        bool window = false) const -> RequestDisposition;
   void ValidateProposal(const TransactionCommandBatch &batch) const;
+  auto IndependentProposalPrefix(const std::vector<ReplicatedLogEntry> &entries) const -> size_t override;
   auto GetRow(table_oid_t table_oid, const EncodedPrimaryKeyV1 &primary_key) const
       -> std::optional<std::pair<TupleMeta, Tuple>>;
   auto InspectRequest(uint64_t client, uint64_t request, const RequestFingerprintV1 &fingerprint, bool window) const

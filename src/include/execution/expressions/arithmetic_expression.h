@@ -84,9 +84,9 @@ class ArithmeticExpression : public AbstractExpression {
     }
     switch (compute_type_) {
       case ArithmeticType::Plus:
-        return lhs.GetAs<int32_t>() + rhs.GetAs<int32_t>();
+        return lhs.Add(rhs).GetAs<int32_t>();
       case ArithmeticType::Minus:
-        return lhs.GetAs<int32_t>() - rhs.GetAs<int32_t>();
+        return lhs.Subtract(rhs).GetAs<int32_t>();
       default:
         UNREACHABLE("Unsupported arithmetic type.");
     }

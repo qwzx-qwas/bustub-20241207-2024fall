@@ -54,14 +54,14 @@ auto Binder::BindValuesList(duckdb_libpgquery::PGList *list) -> std::unique_ptr<
 
     if (!all_values.empty()) {
       if (all_values[0].size() != values.size()) {
-        throw bustub::Exception("values must have the same length");
+        throw bustub::Exception(ExceptionType::SQL_INPUT, "values must have the same length");
       }
     }
     all_values.push_back(std::move(values));
   }
 
   if (all_values.empty()) {
-    throw bustub::Exception("at least one row of values should be provided");
+    throw bustub::Exception(ExceptionType::SQL_INPUT, "at least one row of values should be provided");
   }
 
   return std::make_unique<BoundExpressionListRef>(std::move(all_values), "<unnamed>");
@@ -110,7 +110,7 @@ auto Binder::BindCTE(duckdb_libpgquery::PGWithClause *node) -> std::vector<std::
     auto cte = reinterpret_cast<duckdb_libpgquery::PGCommonTableExpr *>(cte_ele->data.ptr_value);
 
     if (cte->ctequery == nullptr || cte->ctequery->type != duckdb_libpgquery::T_PGSelectStmt) {
-      throw bustub::Exception("SELECT not found");
+      throw bustub::Exception(ExceptionType::SQL_INPUT, "SELECT not found");
     }
 
     if (cte->cterecursive || node->recursive) {
@@ -168,7 +168,7 @@ auto Binder::BindSelect(duckdb_libpgquery::PGSelectStmt *pg_stmt) -> std::unique
 
   // Bind SELECT list.
   if (pg_stmt->targetList == nullptr) {
-    throw bustub::Exception("no select list");
+    throw bustub::Exception(ExceptionType::SQL_INPUT, "no select list");
   }
 
   auto select_list = BindSelectList(pg_stmt->targetList);
@@ -286,7 +286,8 @@ auto Binder::BindJoin(duckdb_libpgquery::PGJoinExpr *root) -> std::unique_ptr<Bo
       break;
     }
     default: {
-      throw bustub::Exception(fmt::format("Join type {} not supported", static_cast<int>(root->jointype)));
+      throw bustub::Exception(ExceptionType::SQL_INPUT,
+                              fmt::format("Join type {} not supported", static_cast<int>(root->jointype)));
     }
   }
   auto left_table = BindTableRef(root->larg);
@@ -302,7 +303,7 @@ auto Binder::BindBaseTableRef(std::string table_name, std::optional<std::string>
     -> std::unique_ptr<BoundBaseTableRef> {
   auto table_info = catalog_.GetTable(table_name);
   if (table_info == nullptr) {
-    throw bustub::Exception(fmt::format("invalid table {}", table_name));
+    throw bustub::Exception(ExceptionType::SQL_INPUT, fmt::format("invalid table {}", table_name));
   }
   return std::make_unique<BoundBaseTableRef>(std::move(table_name), table_info->oid_, std::move(alias),
                                              table_info->schema_);
@@ -341,7 +342,8 @@ auto Binder::BindTableRef(duckdb_libpgquery::PGNode *node) -> std::unique_ptr<Bo
       return BindRangeSubselect(reinterpret_cast<duckdb_libpgquery::PGRangeSubselect *>(node));
     }
     default:
-      throw bustub::Exception(fmt::format("unsupported node type: {}", Binder::NodeTagToString(node->type)));
+      throw bustub::Exception(ExceptionType::SQL_INPUT,
+                              fmt::format("unsupported node type: {}", Binder::NodeTagToString(node->type)));
   }
 }
 
@@ -397,7 +399,7 @@ auto Binder::GetAllColumns(const BoundTableRef &scope) -> std::vector<std::uniqu
       UNREACHABLE("CTE not found");
     }
     default:
-      throw bustub::Exception("select * cannot be used with this TableReferenceType");
+      throw bustub::Exception(ExceptionType::SQL_INPUT, "select * cannot be used with this TableReferenceType");
   }
 }
 
@@ -416,13 +418,13 @@ auto Binder::BindSelectList(duckdb_libpgquery::PGList *list) -> std::vector<std:
     if (expr->type_ == ExpressionType::STAR) {
       // Process `SELECT *`.
       if (!select_list.empty()) {
-        throw bustub::Exception("select * cannot have other expressions in list");
+        throw bustub::Exception(ExceptionType::SQL_INPUT, "select * cannot have other expressions in list");
       }
       select_list = GetAllColumns(*scope_);
       is_select_star = true;
     } else {
       if (is_select_star) {
-        throw bustub::Exception("select * cannot have other expressions in list");
+        throw bustub::Exception(ExceptionType::SQL_INPUT, "select * cannot have other expressions in list");
       }
       if (expr->HasAggregation()) {
         has_agg = true;
@@ -435,7 +437,7 @@ auto Binder::BindSelectList(duckdb_libpgquery::PGList *list) -> std::vector<std:
   }
 
   if (has_agg && has_window_agg) {
-    throw bustub::Exception("cannot have both normal agg and window agg in same query");
+    throw bustub::Exception(ExceptionType::SQL_INPUT, "cannot have both normal agg and window agg in same query");
   }
 
   return select_list;
@@ -451,7 +453,7 @@ auto Binder::BindExpressionList(duckdb_libpgquery::PGList *list) -> std::vector<
     auto expr = BindExpression(target);
 
     if (expr->type_ == ExpressionType::STAR) {
-      throw bustub::Exception("unsupport * in expression list");
+      throw bustub::Exception(ExceptionType::SQL_INPUT, "unsupport * in expression list");
     }
 
     select_list.push_back(std::move(expr));
@@ -469,7 +471,14 @@ auto Binder::BindConstant(duckdb_libpgquery::PGAConst *node) -> std::unique_ptr<
       return std::make_unique<BoundConstant>(ValueFactory::GetIntegerValue(static_cast<int32_t>(val.val.ival)));
     }
     case duckdb_libpgquery::T_PGFloat: {
-      double parsed_val = std::stod(std::string(val.val.str));
+      double parsed_val;
+      try {
+        parsed_val = std::stod(std::string(val.val.str));
+      } catch (const std::out_of_range &) {
+        throw Exception(ExceptionType::OUT_OF_RANGE, "numeric literal out of range");
+      } catch (const std::invalid_argument &) {
+        throw Exception(ExceptionType::CONVERSION, "invalid numeric literal");
+      }
       return std::make_unique<BoundConstant>(ValueFactory::GetDecimalValue(parsed_val));
     }
     case duckdb_libpgquery::T_PGString: {
@@ -482,7 +491,8 @@ auto Binder::BindConstant(duckdb_libpgquery::PGAConst *node) -> std::unique_ptr<
     default:
       break;
   }
-  throw bustub::Exception(fmt::format("unsupported pg value: {}", Binder::NodeTagToString(val.type)));
+  throw bustub::Exception(ExceptionType::SQL_INPUT,
+                          fmt::format("unsupported pg value: {}", Binder::NodeTagToString(val.type)));
 }
 
 auto Binder::BindColumnRef(duckdb_libpgquery::PGColumnRef *node) -> std::unique_ptr<BoundExpression> {
@@ -504,8 +514,8 @@ auto Binder::BindColumnRef(duckdb_libpgquery::PGColumnRef *node) -> std::unique_
       return BindStar(reinterpret_cast<duckdb_libpgquery::PGAStar *>(head_node));
     }
     default:
-      throw bustub::Exception(
-          fmt::format("ColumnRef type {} not implemented!", Binder::NodeTagToString(head_node->type)));
+      throw bustub::Exception(ExceptionType::SQL_INPUT, fmt::format("ColumnRef type {} not implemented!",
+                                                                    Binder::NodeTagToString(head_node->type)));
   }
 }
 
@@ -577,7 +587,7 @@ auto Binder::BindFuncCall(duckdb_libpgquery::PGFuncCall *root) -> std::unique_pt
 
     if (root->over != nullptr) {
       if (root->agg_distinct) {
-        throw bustub::Exception("DISTINCT is not supported in window functions");
+        throw bustub::Exception(ExceptionType::SQL_INPUT, "DISTINCT is not supported in window functions");
       }
 
       auto window = BindWindowExpression(function_name, std::move(children), root->over);
@@ -604,7 +614,7 @@ static auto ResolveColumnRefFromSchema(const Schema &schema, const std::vector<s
   for (const auto &column : schema.GetColumns()) {
     if (StringUtil::Lower(column.GetName()) == col_name[0]) {
       if (column_ref != nullptr) {
-        throw Exception(fmt::format("{} is ambiguous in schema", fmt::join(col_name, ".")));
+        throw Exception(ExceptionType::SQL_INPUT, fmt::format("{} is ambiguous in schema", fmt::join(col_name, ".")));
       }
       column_ref = std::make_unique<BoundColumnRef>(std::vector{column.GetName()});
     }
@@ -637,7 +647,8 @@ auto Binder::ResolveColumnRefFromBaseTableRef(const BoundBaseTableRef &table_ref
   }
 
   if (strip_resolved_expr != nullptr && direct_resolved_expr != nullptr) {
-    throw bustub::Exception(fmt::format("{} is ambiguous in table {}", fmt::join(col_name, "."), table_ref.table_));
+    throw bustub::Exception(ExceptionType::SQL_INPUT,
+                            fmt::format("{} is ambiguous in table {}", fmt::join(col_name, "."), table_ref.table_));
   }
   if (strip_resolved_expr != nullptr) {
     return strip_resolved_expr;
@@ -664,7 +675,8 @@ auto Binder::ResolveColumnRefFromSelectList(const std::vector<std::vector<std::s
   for (const auto &column_full_name : subquery_select_list) {
     if (MatchSuffix(col_name, column_full_name)) {
       if (column_ref != nullptr) {
-        throw Exception(fmt::format("{} is ambiguous in subquery select list", fmt::join(col_name, ".")));
+        throw Exception(ExceptionType::SQL_INPUT,
+                        fmt::format("{} is ambiguous in subquery select list", fmt::join(col_name, ".")));
       }
       column_ref = std::make_unique<BoundColumnRef>(column_full_name);
     }
@@ -692,8 +704,8 @@ auto Binder::ResolveColumnRefFromSubqueryRef(const BoundSubqueryRef &subquery_re
   }
 
   if (strip_resolved_expr != nullptr && direct_resolved_expr != nullptr) {
-    throw bustub::Exception(
-        fmt::format("{} is ambiguous in subquery {}", fmt::join(col_name, "."), subquery_ref.alias_));
+    throw bustub::Exception(ExceptionType::SQL_INPUT, fmt::format("{} is ambiguous in subquery {}",
+                                                                  fmt::join(col_name, "."), subquery_ref.alias_));
   }
   if (strip_resolved_expr != nullptr) {
     return strip_resolved_expr;
@@ -713,7 +725,7 @@ auto Binder::ResolveColumnInternal(const BoundTableRef &table_ref, const std::ve
       auto left_column = ResolveColumnInternal(*cross_product_ref.left_, col_name);
       auto right_column = ResolveColumnInternal(*cross_product_ref.right_, col_name);
       if (left_column && right_column) {
-        throw Exception(fmt::format("{} is ambiguous", fmt::join(col_name, ".")));
+        throw Exception(ExceptionType::SQL_INPUT, fmt::format("{} is ambiguous", fmt::join(col_name, ".")));
       }
       if (left_column != nullptr) {
         return left_column;
@@ -725,7 +737,7 @@ auto Binder::ResolveColumnInternal(const BoundTableRef &table_ref, const std::ve
       auto left_column = ResolveColumnInternal(*join_ref.left_, col_name);
       auto right_column = ResolveColumnInternal(*join_ref.right_, col_name);
       if (left_column != nullptr && right_column != nullptr) {
-        throw Exception(fmt::format("{} is ambiguous", fmt::join(col_name, ".")));
+        throw Exception(ExceptionType::SQL_INPUT, fmt::format("{} is ambiguous", fmt::join(col_name, ".")));
       }
       if (left_column != nullptr) {
         return left_column;
@@ -747,7 +759,7 @@ auto Binder::ResolveColumnInternal(const BoundTableRef &table_ref, const std::ve
       UNREACHABLE("CTE not found");
     }
     default:
-      throw bustub::Exception("unsupported TableReferenceType");
+      throw bustub::Exception(ExceptionType::SQL_INPUT, "unsupported TableReferenceType");
   }
 }
 
@@ -756,7 +768,7 @@ auto Binder::ResolveColumn(const BoundTableRef &scope, const std::vector<std::st
   BUSTUB_ASSERT(!scope.IsInvalid(), "invalid scope");
   auto expr = ResolveColumnInternal(scope, col_name);
   if (!expr) {
-    throw bustub::Exception(fmt::format("column {} not found", fmt::join(col_name, ".")));
+    throw bustub::Exception(ExceptionType::SQL_INPUT, fmt::format("column {} not found", fmt::join(col_name, ".")));
   }
   return expr;
 }
@@ -778,7 +790,7 @@ auto Binder::BindAExpr(duckdb_libpgquery::PGAExpr *root) -> std::unique_ptr<Boun
   auto name = std::string((reinterpret_cast<duckdb_libpgquery::PGValue *>(root->name->head->data.ptr_value))->val.str);
 
   if (root->kind != duckdb_libpgquery::PG_AEXPR_OP) {
-    throw bustub::Exception("unsupported op in AExpr");
+    throw bustub::Exception(ExceptionType::SQL_INPUT, "unsupported op in AExpr");
   }
 
   std::unique_ptr<BoundExpression> left_expr = nullptr;
@@ -858,7 +870,8 @@ auto Binder::BindExpression(duckdb_libpgquery::PGNode *node) -> std::unique_ptr<
     default:
       break;
   }
-  throw bustub::Exception(fmt::format("Expr of type {} not implemented", Binder::NodeTagToString(node->type)));
+  throw bustub::Exception(ExceptionType::SQL_INPUT,
+                          fmt::format("Expr of type {} not implemented", Binder::NodeTagToString(node->type)));
 }
 
 auto Binder::BindLimitCount(duckdb_libpgquery::PGNode *root) -> std::unique_ptr<BoundExpression> {

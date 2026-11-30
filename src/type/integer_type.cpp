@@ -76,7 +76,7 @@ auto IntegerType::Add(const Value &left, const Value &right) const -> Value {
   }
 
   INT_MODIFY_FUNC(AddValue, +);
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto IntegerType::Subtract(const Value &left, const Value &right) const -> Value {
@@ -88,7 +88,7 @@ auto IntegerType::Subtract(const Value &left, const Value &right) const -> Value
 
   INT_MODIFY_FUNC(SubtractValue, -);
 
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto IntegerType::Multiply(const Value &left, const Value &right) const -> Value {
@@ -100,7 +100,7 @@ auto IntegerType::Multiply(const Value &left, const Value &right) const -> Value
 
   INT_MODIFY_FUNC(MultiplyValue, *);
 
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto IntegerType::Divide(const Value &left, const Value &right) const -> Value {
@@ -116,7 +116,7 @@ auto IntegerType::Divide(const Value &left, const Value &right) const -> Value {
 
   INT_MODIFY_FUNC(DivideValue, /);
 
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto IntegerType::Modulo(const Value &left, const Value &right) const -> Value {
@@ -149,7 +149,7 @@ auto IntegerType::Modulo(const Value &left, const Value &right) const -> Value {
       break;
   }
 
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto IntegerType::Sqrt(const Value &val) const -> Value {
@@ -178,7 +178,7 @@ auto IntegerType::OperateNull(const Value &left __attribute__((unused)), const V
       break;
   }
 
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto IntegerType::CompareEquals(const Value &left, const Value &right) const -> CmpBool {
@@ -191,7 +191,7 @@ auto IntegerType::CompareEquals(const Value &left, const Value &right) const -> 
 
   INT_COMPARE_FUNC(==);  // NOLINT
 
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto IntegerType::CompareNotEquals(const Value &left, const Value &right) const -> CmpBool {
@@ -203,7 +203,7 @@ auto IntegerType::CompareNotEquals(const Value &left, const Value &right) const 
 
   INT_COMPARE_FUNC(!=);  // NOLINT
 
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto IntegerType::CompareLessThan(const Value &left, const Value &right) const -> CmpBool {
@@ -215,7 +215,7 @@ auto IntegerType::CompareLessThan(const Value &left, const Value &right) const -
 
   INT_COMPARE_FUNC(<);  // NOLINT
 
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto IntegerType::CompareLessThanEquals(const Value &left, const Value &right) const -> CmpBool {
@@ -227,7 +227,7 @@ auto IntegerType::CompareLessThanEquals(const Value &left, const Value &right) c
 
   INT_COMPARE_FUNC(<=);  // NOLINT
 
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto IntegerType::CompareGreaterThan(const Value &left, const Value &right) const -> CmpBool {
@@ -239,7 +239,7 @@ auto IntegerType::CompareGreaterThan(const Value &left, const Value &right) cons
 
   INT_COMPARE_FUNC(>);  // NOLINT
 
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto IntegerType::CompareGreaterThanEquals(const Value &left, const Value &right) const -> CmpBool {
@@ -251,7 +251,7 @@ auto IntegerType::CompareGreaterThanEquals(const Value &left, const Value &right
 
   INT_COMPARE_FUNC(>=);  // NOLINT
 
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto IntegerType::ToString(const Value &val) const -> std::string {
@@ -326,6 +326,6 @@ auto IntegerType::CastAs(const Value &val, const TypeId type_id) const -> Value 
     default:
       break;
   }
-  throw Exception("Integer is not coercable to " + Type::TypeIdToString(type_id));
+  throw Exception(ExceptionType::CONVERSION, "Integer is not coercable to " + Type::TypeIdToString(type_id));
 }
 }  // namespace bustub

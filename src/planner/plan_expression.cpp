@@ -85,7 +85,7 @@ auto Planner::PlanColumnRef(const BoundColumnRef &expr, const std::vector<Abstra
     auto col_idx_left = left_schema.TryGetColIdx(col_name);
     auto col_idx_right = right_schema.TryGetColIdx(col_name);
     if (col_idx_left && col_idx_right) {
-      throw bustub::Exception(fmt::format("ambiguous column name {}", col_name));
+      throw bustub::Exception(ExceptionType::SQL_INPUT, fmt::format("ambiguous column name {}", col_name));
     }
     if (col_idx_left) {
       auto col_type = left_schema.GetColumn(*col_idx_left);
@@ -95,7 +95,7 @@ auto Planner::PlanColumnRef(const BoundColumnRef &expr, const std::vector<Abstra
       auto col_type = right_schema.GetColumn(*col_idx_right);
       return std::make_tuple(col_name, std::make_shared<ColumnValueExpression>(1, *col_idx_right, col_type));
     }
-    throw bustub::Exception(fmt::format("column name {} not found", col_name));
+    throw bustub::Exception(ExceptionType::SQL_INPUT, fmt::format("column name {} not found", col_name));
   }
   UNREACHABLE("no executor with expression has more than 2 children for now");
 }
@@ -143,7 +143,7 @@ void Planner::AddAggCallToContext(BoundExpression &expr) {
     default:
       break;
   }
-  throw Exception(fmt::format("expression type {} not supported in planner yet", expr.type_));
+  throw Exception(ExceptionType::SQL_INPUT, fmt::format("expression type {} not supported in planner yet", expr.type_));
 }
 
 auto Planner::PlanExpression(const BoundExpression &expr, const std::vector<AbstractPlanNodeRef> &children)
@@ -182,7 +182,7 @@ auto Planner::PlanExpression(const BoundExpression &expr, const std::vector<Abst
     default:
       break;
   }
-  throw Exception(fmt::format("expression type {} not supported in planner yet", expr.type_));
+  throw Exception(ExceptionType::SQL_INPUT, fmt::format("expression type {} not supported in planner yet", expr.type_));
 }
 
 }  // namespace bustub

@@ -56,6 +56,16 @@ struct RaftNodeConfig {
   size_t append_batch_bytes_{1024 * 1024};
 };
 
+struct ProposalAttempt {
+  uint64_t attempt_id_;
+  uint64_t first_index_;
+};
+enum class ProposalEntryStatus { Rejected, Retryable };
+struct ProposalEntryResult {
+  ProposalEntryStatus status_;
+  std::exception_ptr error_;  // Non-null only for Rejected(SqlRequestError).
+};
+
 /** Single-threaded, explicitly ticked Raft core for one static voter group. */
 class RaftNode {
  public:
@@ -72,16 +82,17 @@ class RaftNode {
   void Receive(NodeId from, const RaftMessage &message);
 
   /** Returns an accepted index; durable/commit/apply progress follows completion. */
-  auto Propose(EntryType type, std::vector<std::byte> payload) -> std::optional<uint64_t>;
-  /** Independent, prevalidated business dependencies; each entry is still its own command.
-   * Moves entries only after acceptance. Returns the first assigned index. */
-  auto ProposeBatch(std::vector<ReplicatedLogEntry> &entries) -> std::optional<uint64_t>;
+  auto Propose(EntryType type, std::vector<std::byte> payload, uint64_t *attempt_id = nullptr)
+      -> std::optional<uint64_t>;
+  /** Validate before appending. Acceptance assigns an attempt identity, not a
+   * durability promise. Consume any unappended members by attempt and offset. */
+  auto ProposeBatch(std::vector<ReplicatedLogEntry> &entries) -> std::optional<ProposalAttempt>;
   /** Start one non-coalesced current-term quorum probe for a linearizable read. */
   auto StartReadIndex(uint64_t context) -> bool;
   /** Consume a completed probe's read index; nullopt means incomplete or unknown. */
   auto TakeReadIndex(uint64_t context) -> std::optional<uint64_t>;
   void CancelReadIndex(uint64_t context);
-  auto TakeProposalError(uint64_t index) -> std::exception_ptr;
+  auto TakeProposalResult(uint64_t attempt_id, size_t offset) -> std::optional<ProposalEntryResult>;
   auto CreateSnapshot() -> bool;
   auto Busy() const -> bool;
   auto SnapshotQuotaDeferred() const noexcept -> bool { return snapshot_quota_deferred_; }
@@ -123,7 +134,7 @@ class RaftNode {
   auto UpdateLogTip() -> Operation;
   auto Dispatch(NodeId from, RaftMessage message, ResourceCharge charge) -> Operation;
   auto RunTick() -> Operation;
-  auto RunProposal(std::vector<ReplicatedLogEntry> entries) -> Operation;
+  auto RunProposal(uint64_t attempt_id, std::vector<ReplicatedLogEntry> entries) -> Operation;
   auto RunSnapshot() -> Operation;
   auto FinishSnapshotCapture() -> Operation;
   auto FinishSnapshotPublication() -> Operation;
@@ -177,7 +188,8 @@ class RaftNode {
   std::optional<RaftSnapshot> latest_snapshot_;
   bool draining_{false};
   bool log_mutating_{false};
-  std::map<uint64_t, std::exception_ptr> proposal_errors_;
+  uint64_t next_attempt_id_{0};  // Never reset on a term change or Stop/Start.
+  std::map<uint64_t, std::map<size_t, ProposalEntryResult>> proposal_results_;
   RaftNodeConfig config_;
   std::shared_ptr<RaftTransport> transport_;
   std::unique_ptr<StableStore> stable_store_;

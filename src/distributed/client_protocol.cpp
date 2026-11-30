@@ -15,6 +15,7 @@
 #include <utility>
 
 #include "common/byte_codec.h"
+#include "distributed/sql_request_error.h"
 
 namespace bustub {
 namespace {
@@ -234,7 +235,7 @@ auto ClientProtocolCodec::DecodeResponse(const std::vector<std::byte> &frame) ->
 
 auto ClientQueryResultCodec::Encode(const ClientQueryResultV1 &result) -> std::vector<std::byte> {
   if (result.columns_.size() > MAX_RESULT_COLUMNS || result.rows_.size() > MAX_RESULT_ROWS) {
-    throw std::runtime_error("client query result shape exceeds the V1 limit");
+    throw SqlRequestError("client query result shape exceeds the V1 limit");
   }
   ByteWriter body;
   body.PutU32(FORMAT_VERSION);
@@ -252,7 +253,7 @@ auto ClientQueryResultCodec::Encode(const ClientQueryResultV1 &result) -> std::v
     }
   }
   if (body.Data().size() > MAX_RESULT_BYTES - RESULT_MAGIC.size() - sizeof(uint32_t)) {
-    throw std::runtime_error("client query result exceeds the V1 byte limit");
+    throw SqlRequestError("client query result exceeds the V1 byte limit");
   }
   return EncodeChecksummedFrame(RESULT_MAGIC.data(), RESULT_MAGIC.size(), body.Data(),
                                 MAX_RESULT_BYTES - RESULT_MAGIC.size() - sizeof(uint32_t), "client query result");

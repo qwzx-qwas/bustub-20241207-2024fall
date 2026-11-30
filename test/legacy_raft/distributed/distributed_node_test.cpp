@@ -6,6 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -29,8 +30,124 @@
 #include "distributed/node.h"
 #include "gtest/gtest.h"
 #include "raft/snapshot_store.h"
+#include "storage/disk/object_io.h"
+#include "storage/disk/object_reference.h"
+#include "storage/disk/object_transaction.h"
 
 namespace bustub {
+
+class DistributedNodeTestPeer {
+ public:
+  using WriteHandle = std::shared_ptr<DistributedNode::ActiveWrite>;
+  static void EnableDiagnostics(DistributedNode &node) {
+    if (node.fatal_diagnostic_fd_ < 0) {
+      node.fatal_diagnostic_fd_ = open("/dev/null", O_WRONLY | O_CLOEXEC);
+      if (node.fatal_diagnostic_fd_ < 0) throw std::runtime_error("test diagnostic descriptor failed");
+    }
+  }
+  static auto Fatal(DistributedNode &node) -> bool {
+    std::lock_guard lock(node.mutex_);
+    EXPECT_EQ(node.fatal_error_ != nullptr, node.first_fatal_.Recorded());
+    return node.fatal_error_ != nullptr;
+  }
+  static auto Stopping(DistributedNode &node) -> bool { return node.stopping_.load(std::memory_order_acquire); }
+  static auto Claimed(DistributedNode &node, const WriteHandle &write) -> bool {
+    std::lock_guard lock(node.mutex_);
+    return write->claimed_;
+  }
+  static auto ClaimsEmpty(DistributedNode &node) -> bool {
+    std::lock_guard lock(node.mutex_);
+    return node.writes_.empty() && node.clients_.empty() && node.table_writes_.empty() &&
+           node.catalog_writes_.empty() && node.write_bytes_ == 0;
+  }
+  static auto ReadFailure(DistributedNode &node, std::exception_ptr error, bool stopping) -> ClientResponseV1 {
+    std::lock_guard lock(node.mutex_);
+    DistributedNode::RequestState state;
+    state.read_ = node.raft_node_->BusinessTasks().Submit(
+        0, false, [error]() -> PublishedSqlRead { std::rethrow_exception(error); });
+    if (!state.read_) throw std::runtime_error("test read admission failed");
+    node.raft_node_->BusinessTasks().Drain();
+    node.stopping_.store(stopping, std::memory_order_release);
+    auto response = node.StepRead({900, ClientReadConsistency::STALE, "SELECT 1;"}, state);
+    if (!response) throw std::runtime_error("test read did not finish");
+    return *response;
+  }
+  static void InvalidResponse(DistributedNode &node) {
+    std::lock_guard lock(node.mutex_);
+    node.config_.node_id_ = 0;  // EncodeResponse must reject this internal invariant.
+  }
+  static auto Response(DistributedNode &node, const WriteHandle &write) -> std::optional<ClientResponseV1> {
+    std::lock_guard lock(node.mutex_);
+    return write->response_;
+  }
+  static auto StagePrepareFailure(DistributedNode &node, bool window) -> WriteHandle {
+    std::lock_guard lock(node.mutex_);
+    auto active = std::make_shared<DistributedNode::ActiveWrite>();
+    active->sequence_ = ++node.next_write_;
+    active->client_id_ = 123;
+    active->request_id_ = 1;
+    active->window_ = window;
+    active->proposal_term_ = node.raft_node_->CurrentTerm();
+    active->work_ = node.raft_node_->BusinessTasks().Submit(
+        0, false, []() -> DistributedNode::WriteWork { throw std::runtime_error("internal prepare read failure"); });
+    node.clients_[123].emplace(1, active->sequence_);
+    node.writes_.emplace(active->sequence_, active);
+    node.Wake();
+    return active;
+  }
+  static auto StageBatch(DistributedNode &node, bool window, bool corrupt = false) -> std::vector<WriteHandle> {
+    std::lock_guard lock(node.mutex_);
+    std::vector<WriteHandle> writes;
+    for (size_t n = 0; n < 3; ++n) {
+      auto active = std::make_shared<DistributedNode::ActiveWrite>();
+      active->sequence_ = ++node.next_write_;
+      active->client_id_ = 100 + n;
+      active->request_id_ = 2;
+      active->window_ = window;
+      active->sql_ = "INSERT INTO isolated VALUES (" + std::to_string(11 + n) + ");";
+      active->request_fingerprint_ = ComputeWriteIntentFingerprintV1(active->sql_);
+      active->proposal_term_ = node.raft_node_->CurrentTerm();
+      active->command_limit_ = node.config_.max_write_command_bytes_;
+      active->plan_ = std::make_shared<SqlWritePlan>(node.state_machine_->AnalyzeSql(
+          active->sql_, active->client_id_, active->request_id_, active->request_fingerprint_));
+      auto batch = node.state_machine_->PrepareSql(*active->plan_, active->client_id_, active->request_id_,
+                                                   active->request_fingerprint_, active->command_limit_);
+      if (!batch) throw std::runtime_error("test plan unexpectedly stale");
+      batch->format_version_ = window ? 3 : 2;
+      if (n == 1) ++batch->expected_start_schema_epoch_;  // A committed-state precondition refusal.
+      active->prepared_ = DistributedNode::WriteWork{DistributedNode::WriteWork::Phase::PREPARE,
+                                                     RequestDisposition::NEW_REQUEST,
+                                                     CommandBatchCodec::Encode(*batch),
+                                                     {},
+                                                     false};
+      if (corrupt && n == 1) active->prepared_->bytes_.resize(1);
+      ++node.table_writes_[active->plan_->table_].plans_;
+      node.clients_[active->client_id_].emplace(active->request_id_, active->sequence_);
+      node.writes_.emplace(active->sequence_, active);
+      if (!node.AcquireWrite(active)) throw std::runtime_error("independent test keys blocked");
+      writes.push_back(active);
+    }
+    // The next request in W1's session must wait through W1's retry and apply.
+    auto next = std::make_shared<DistributedNode::ActiveWrite>();
+    next->sequence_ = ++node.next_write_;
+    next->client_id_ = 100;
+    next->request_id_ = 3;
+    next->window_ = window;
+    next->sql_ = "DELETE FROM isolated WHERE id=11;";
+    next->request_fingerprint_ = ComputeWriteIntentFingerprintV1(next->sql_);
+    next->proposal_term_ = node.raft_node_->CurrentTerm();
+    next->command_limit_ = node.config_.max_write_command_bytes_;
+    node.clients_[100].emplace(3, next->sequence_);
+    node.writes_.emplace(next->sequence_, next);
+    writes.push_back(next);
+    node.ReconcileActiveWrite();
+    if (next->work_ || next->plan_ || next->prepared_ || next->proposal_index_)
+      throw std::runtime_error("session head gate was bypassed");
+    node.Wake();
+    return writes;
+  }
+};
+
 namespace {
 
 auto AllocateLoopbackPorts(size_t count) -> std::vector<uint16_t> {
@@ -58,6 +175,62 @@ auto AllocateLoopbackPorts(size_t count) -> std::vector<uint16_t> {
   }
   return {unique.begin(), unique.end()};
 }
+
+class PolicyNodeCluster {
+ public:
+  PolicyNodeCluster() {
+    root_ = std::filesystem::temp_directory_path() / ("bustub-policy-node-" + std::to_string(getpid()));
+    std::filesystem::remove_all(root_);
+    const auto ports = AllocateLoopbackPorts(6);
+    for (size_t n = 0; n < nodes_.size(); ++n) {
+      DistributedNodeConfig config;
+      config.node_id_ = n + 1;
+      config.group_id_ = "policy";
+      config.data_directory_ = root_ / std::to_string(n + 1);
+      config.raft_listen_ = {"127.0.0.1", ports[n]};
+      config.client_listen_ = {"127.0.0.1", ports[n + 3]};
+      for (size_t peer = 0; peer < nodes_.size(); ++peer)
+        if (peer != n)
+          config.peers_.emplace(peer + 1,
+                                DistributedPeerConfig{{"127.0.0.1", ports[peer]}, {"127.0.0.1", ports[peer + 3]}});
+      config.election_timeout_min_ms_ = 60 + 40 * n;
+      config.election_timeout_max_ms_ = 90 + 40 * n;
+      config.heartbeat_interval_ms_ = 10;
+      config.tick_interval_ms_ = 2;
+      config.client_timeout_ms_ = 3000;
+      config.buffer_pool_size_ = 64;
+      nodes_[n] = DistributedNode::Open(config);
+      DistributedNodeTestPeer::EnableDiagnostics(*nodes_[n]);
+      nodes_[n]->Start();
+    }
+    AwaitLeader();
+  }
+  ~PolicyNodeCluster() {
+    for (auto &node : nodes_) node.reset();
+    std::filesystem::remove_all(root_);
+  }
+  void AwaitLeader() {
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < end) {
+      for (auto &node : nodes_) {
+        if (node->IsRunning() && node->HandleRequest(ClientStatusRequestV1{1}).leader_ready_) {
+          node_ = node.get();
+          return;
+        }
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    throw std::runtime_error("policy test leader did not become ready");
+  }
+  auto Send(const ClientRequestV1 &request) -> ClientResponseV1 {
+    return DistributedClient::Send(node_->ClientEndpoint(), request, 4000);
+  }
+  DistributedNode *node_{nullptr};
+
+ private:
+  std::array<std::unique_ptr<DistributedNode>, 3> nodes_;
+  std::filesystem::path root_;
+};
 
 class ThreeNodeInProcessCluster {
  public:
@@ -1141,6 +1314,177 @@ TEST(DistributedNodeTest, VarcharEqualityMissesAndNumericRangesKeepTheirSemantic
     const auto range = read("SELECT id FROM " + table + " WHERE id >= 2 AND id < 3;");
     ASSERT_EQ(range.status_, ClientResponseStatus::OK);
     EXPECT_EQ(ClientQueryResultCodec::Decode(range.payload_).rows_, (std::vector<std::vector<std::string>>{{"2"}}));
+  }
+}
+
+TEST(DistributedNodeTest, ReadSqlErrorsRejectWithoutPoisoningNode) {
+  PolicyNodeCluster f;
+  uint64_t request = 10;
+  for (const auto *sql :
+       {"SELECT 1 / 0;", "SELECT 1 + 'abc';", "SELECT 1 = 'abc';", "SELECT;", "SELECT CAST('abc' AS INT);",
+        "SELECT 2147483647 + 1;", "SELECT CAST('wat' AS BOOLEAN);", "SELECT 1; SELECT 2;", "DELETE FROM absent;",
+        "SELEC 1;", "SELECT * FROM absent;", "SELECT lower(1);"}) {
+    SCOPED_TRACE(sql);
+    EXPECT_EQ(f.Send(ClientReadRequestV1{request++, ClientReadConsistency::LINEARIZABLE, sql}).status_,
+              ClientResponseStatus::REJECTED);
+    EXPECT_FALSE(DistributedNodeTestPeer::Fatal(*f.node_));
+    EXPECT_EQ(f.Send(ClientReadRequestV1{request++, ClientReadConsistency::LINEARIZABLE, "SELECT 1;"}).status_,
+              ClientResponseStatus::OK);
+  }
+}
+
+TEST(DistributedNodeTest, ReadBusyAndConfirmedCancellationAreUnavailableWithoutFatal) {
+  const std::vector<std::exception_ptr> busy{
+      std::make_exception_ptr(MetadataCommitBusy("held")), std::make_exception_ptr(ObjectIOBusy()),
+      std::make_exception_ptr(ObjectReferenceError(ObjectReferenceErrorCode::Busy, "held")),
+      std::make_exception_ptr(ObjectOwnershipQuotaBusy("quota"))};
+  PolicyNodeCluster f;
+  for (const auto &error : busy) {
+    EXPECT_EQ(DistributedNodeTestPeer::ReadFailure(*f.node_, error, false).status_, ClientResponseStatus::UNAVAILABLE);
+    EXPECT_FALSE(DistributedNodeTestPeer::Fatal(*f.node_));
+  }
+  for (const auto &error : {std::make_exception_ptr(ObjectRetryCancelled()),
+                            std::make_exception_ptr(MetadataError(MetadataErrorCode::NotReady, "stopped"))}) {
+    EXPECT_EQ(DistributedNodeTestPeer::ReadFailure(*f.node_, error, true).status_, ClientResponseStatus::UNAVAILABLE);
+    EXPECT_FALSE(DistributedNodeTestPeer::Fatal(*f.node_));
+  }
+  f.node_->Stop();
+  f.node_->Start();
+  EXPECT_FALSE(DistributedNodeTestPeer::Stopping(*f.node_));
+  f.AwaitLeader();
+  EXPECT_EQ(f.Send(ClientReadRequestV1{20, ClientReadConsistency::LINEARIZABLE, "SELECT 1;"}).status_,
+            ClientResponseStatus::OK);
+  EXPECT_FALSE(DistributedNodeTestPeer::Fatal(*f.node_));
+  // Start must clear the stopping flag: an unsolicited cancellation is fatal.
+  EXPECT_EQ(
+      DistributedNodeTestPeer::ReadFailure(*f.node_, std::make_exception_ptr(ObjectRetryCancelled()), false).status_,
+      ClientResponseStatus::UNAVAILABLE);
+  EXPECT_TRUE(DistributedNodeTestPeer::Fatal(*f.node_));
+}
+
+TEST(DistributedNodeTest, ReadStorageInternalAndUnconfirmedCancellationLatchFatal) {
+  for (const auto &error :
+       {std::make_exception_ptr(std::runtime_error("read IO failed")),
+        std::make_exception_ptr(MetadataError(MetadataErrorCode::Corrupt, "corrupt")),
+        std::make_exception_ptr(MetadataError(MetadataErrorCode::NotReady, "unexpected stop")),
+        std::make_exception_ptr(MetadataError(MetadataErrorCode::ResourceUnavailable, "space", true)),
+        std::make_exception_ptr(Exception(ExceptionType::OUT_OF_MEMORY, "oom", false)),
+        std::make_exception_ptr(Exception("untyped engine failure", false))}) {
+    PolicyNodeCluster f;
+    EXPECT_EQ(DistributedNodeTestPeer::ReadFailure(*f.node_, error, false).status_, ClientResponseStatus::UNAVAILABLE);
+    EXPECT_TRUE(DistributedNodeTestPeer::Fatal(*f.node_));
+    EXPECT_EQ(f.Send(ClientStatusRequestV1{2}).status_, ClientResponseStatus::UNAVAILABLE);
+  }
+}
+
+TEST(DistributedNodeTest, BatchValidationRejectsOnlyFailedMemberAndReleasesAllClaims) {
+  for (const bool window : {false, true}) {
+    SCOPED_TRACE(window);
+    PolicyNodeCluster f;
+    ASSERT_EQ(f.Send(ClientWriteRequestV1{999, 1, "CREATE TABLE isolated(id int PRIMARY KEY);"}).status_,
+              ClientResponseStatus::COMMITTED);
+    for (uint64_t n = 0; n < 3; ++n)
+      ASSERT_EQ(f.Send(ClientWriteRequestV1{100 + n, 1, "INSERT INTO isolated VALUES (" + std::to_string(n + 1) + ");",
+                                            window})
+                    .status_,
+                ClientResponseStatus::COMMITTED);
+    const auto writes = DistributedNodeTestPeer::StageBatch(*f.node_, window);
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    for (size_t n = 0; n < writes.size(); ++n) {
+      std::optional<ClientResponseV1> response;
+      while (!(response = DistributedNodeTestPeer::Response(*f.node_, writes[n])) &&
+             std::chrono::steady_clock::now() < end && !DistributedNodeTestPeer::Fatal(*f.node_))
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      ASSERT_TRUE(response) << "write " << n;
+      EXPECT_EQ(response->status_,
+                n == 1 ? (window ? ClientResponseStatus::DURABLE_REJECTED : ClientResponseStatus::REJECTED)
+                       : ClientResponseStatus::COMMITTED);
+      if (window && n == 1) {
+        const auto receipt = WriteResponseCodec::Decode(response->payload_);
+        EXPECT_EQ(receipt.status_, WriteStatus::REJECTED);
+        EXPECT_EQ(f.Send(ClientWriteRequestV1{101, 2, "INSERT INTO isolated VALUES (12);", true}).payload_,
+                  response->payload_);
+      }
+    }
+    EXPECT_TRUE(DistributedNodeTestPeer::ClaimsEmpty(*f.node_));
+    for (const auto &write : writes) EXPECT_FALSE(DistributedNodeTestPeer::Claimed(*f.node_, write));
+    EXPECT_FALSE(DistributedNodeTestPeer::Fatal(*f.node_));
+    const auto rows = f.Send(
+        ClientReadRequestV1{901, ClientReadConsistency::LINEARIZABLE, "SELECT id FROM isolated WHERE id >= 11;"});
+    ASSERT_EQ(rows.status_, ClientResponseStatus::OK);
+    EXPECT_EQ(ClientQueryResultCodec::Decode(rows.payload_).rows_, (std::vector<std::vector<std::string>>{{"13"}}));
+    // A following request also proves the rejected session/key owner was released.
+    EXPECT_EQ(f.Send(ClientWriteRequestV1{101, window ? 3U : 2U, "INSERT INTO isolated VALUES (12);", window}).status_,
+              ClientResponseStatus::COMMITTED);
+  }
+}
+
+TEST(DistributedNodeTest, CorruptProposalIsFatalForBothWindowAndLegacyWrites) {
+  for (const bool window : {false, true}) {
+    PolicyNodeCluster f;
+    ASSERT_EQ(f.Send(ClientWriteRequestV1{999, 1, "CREATE TABLE isolated(id int PRIMARY KEY);"}).status_,
+              ClientResponseStatus::COMMITTED);
+    for (uint64_t n = 0; n < 3; ++n)
+      ASSERT_EQ(f.Send(ClientWriteRequestV1{100 + n, 1, "INSERT INTO isolated VALUES (" + std::to_string(n + 1) + ");",
+                                            window})
+                    .status_,
+                ClientResponseStatus::COMMITTED);
+    auto writes = DistributedNodeTestPeer::StageBatch(*f.node_, window, true);
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!DistributedNodeTestPeer::Fatal(*f.node_) && std::chrono::steady_clock::now() < end)
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    EXPECT_TRUE(DistributedNodeTestPeer::Fatal(*f.node_));
+    for (const auto &write : writes) EXPECT_FALSE(DistributedNodeTestPeer::Response(*f.node_, write));
+    EXPECT_EQ(f.Send(ClientStatusRequestV1{3}).status_, ClientResponseStatus::UNAVAILABLE);
+    f.node_->Stop();
+    EXPECT_TRUE(DistributedNodeTestPeer::ClaimsEmpty(*f.node_));
+  }
+}
+
+TEST(DistributedNodeTest, MalformedClientFrameClosesOnlyConnection) {
+  PolicyNodeCluster f;
+  const auto endpoint = f.node_->ClientEndpoint();
+  const int fd = socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_GE(fd, 0);
+  struct CloseSocket {
+    int fd_;
+    ~CloseSocket() { close(fd_); }
+  } cleanup{fd};
+  timeval timeout{2, 0};
+  ASSERT_EQ(setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)), 0);
+  sockaddr_in address{};
+  address.sin_family = AF_INET;
+  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  address.sin_port = htons(endpoint.port_);
+  ASSERT_EQ(connect(fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)), 0);
+  auto bytes = ClientProtocolCodec::EncodeRequest(ClientStatusRequestV1{1});
+  bytes.back() ^= std::byte{1};
+  ASSERT_EQ(send(fd, bytes.data(), bytes.size(), MSG_NOSIGNAL), static_cast<ssize_t>(bytes.size()));
+  char byte;
+  EXPECT_EQ(recv(fd, &byte, 1, 0), 0);
+  EXPECT_FALSE(DistributedNodeTestPeer::Fatal(*f.node_));
+  EXPECT_EQ(f.Send(ClientStatusRequestV1{2}).status_, ClientResponseStatus::OK);
+}
+
+TEST(DistributedNodeTest, ClientResponseEncodingInvariantLatchesFatal) {
+  PolicyNodeCluster f;
+  DistributedNodeTestPeer::InvalidResponse(*f.node_);
+  EXPECT_THROW(f.Send(ClientStatusRequestV1{2}), std::exception);
+  EXPECT_TRUE(DistributedNodeTestPeer::Fatal(*f.node_));
+}
+
+TEST(DistributedNodeTest, InternalPrepareFailureNeverBecomesAClientRejection) {
+  for (const bool window : {false, true}) {
+    PolicyNodeCluster f;
+    const auto write = DistributedNodeTestPeer::StagePrepareFailure(*f.node_, window);
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!DistributedNodeTestPeer::Fatal(*f.node_) && std::chrono::steady_clock::now() < end)
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    EXPECT_TRUE(DistributedNodeTestPeer::Fatal(*f.node_));
+    EXPECT_FALSE(DistributedNodeTestPeer::Response(*f.node_, write));
+    EXPECT_EQ(f.Send(ClientStatusRequestV1{3}).status_, ClientResponseStatus::UNAVAILABLE);
+    f.node_->Stop();
+    EXPECT_TRUE(DistributedNodeTestPeer::ClaimsEmpty(*f.node_));
   }
 }
 

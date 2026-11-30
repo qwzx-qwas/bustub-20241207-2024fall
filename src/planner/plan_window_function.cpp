@@ -37,14 +37,14 @@ void CheckOrderByCompatible(const std::vector<std::vector<OrderBy>> &order_by_ex
   std::vector<OrderBy> first_order_by = order_by_exprs[0];
   for (auto &order_by : order_by_exprs) {
     if (order_by.size() != first_order_by.size()) {
-      throw Exception("order by clause of window functions are not compatible");
+      throw Exception(ExceptionType::SQL_INPUT, "order by clause of window functions are not compatible");
     }
     for (uint32_t i = 0; i < order_by.size(); i++) {
       if (order_by[i].first != first_order_by[i].first) {
-        throw Exception("order by clause of window functions are not compatible");
+        throw Exception(ExceptionType::SQL_INPUT, "order by clause of window functions are not compatible");
       }
       if (order_by[i].second->ToString() != first_order_by[i].second->ToString()) {
-        throw Exception("order by clause of window functions are not compatible");
+        throw Exception(ExceptionType::SQL_INPUT, "order by clause of window functions are not compatible");
       }
     }
   }
@@ -97,7 +97,8 @@ auto Planner::PlanSelectWindow(const SelectStatement &statement, AbstractPlanNod
     if (window_call.start_ != WindowBoundary::UNBOUNDED_PRECEDING ||
         (window_call.end_ != WindowBoundary::CURRENT_ROW_ROWS &&
          window_call.end_ != WindowBoundary::CURRENT_ROW_RANGE)) {
-      throw Exception("BusTub currently only support window function with default window frame settings");
+      throw Exception(ExceptionType::SQL_INPUT,
+                      "BusTub currently only support window function with default window frame settings");
     }
     std::vector<AbstractExpressionRef> partition_by;
     for (auto &item : window_call.partition_by_) {
@@ -107,7 +108,7 @@ auto Planner::PlanSelectWindow(const SelectStatement &statement, AbstractPlanNod
     partition_by_exprs.emplace_back(std::move(partition_by));
 
     if (window_call.func_name_ == "rank" && window_call.order_bys_.empty()) {
-      throw Exception("order by clause is mandatory for rank function");
+      throw Exception(ExceptionType::SQL_INPUT, "order by clause is mandatory for rank function");
     }
 
     std::vector<OrderBy> order_by;

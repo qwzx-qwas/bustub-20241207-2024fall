@@ -160,7 +160,8 @@ auto TimestampType::CastAs(const Value &val, const TypeId type_id) const -> Valu
     default:
       break;
   }
-  throw Exception("TIMESTAMP is not coercable to " + Type::GetInstance(type_id)->ToString(val));
+  throw Exception(ExceptionType::CONVERSION,
+                  "TIMESTAMP is not coercable to " + Type::GetInstance(type_id)->ToString(val));
 }
 
 }  // namespace bustub

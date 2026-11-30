@@ -50,6 +50,8 @@ enum class ExceptionType {
   NOT_IMPLEMENTED = 11,
   /** Execution exception. */
   EXECUTION = 12,
+  /** Invalid or unsupported SQL supplied by a client (binding/planning). */
+  SQL_INPUT = 13,
 };
 
 extern std::atomic<bool> global_disable_execution_exception_print;
@@ -114,6 +116,8 @@ class Exception : public std::runtime_error {
         return "Not implemented";
       case ExceptionType::EXECUTION:
         return "Execution";
+      case ExceptionType::SQL_INPUT:
+        return "SQL Input";
       default:
         return "Unknown";
     }

@@ -174,41 +174,47 @@ auto VarlenType::CastAs(const Value &value, const TypeId type_id) const -> Value
       if (str == "false" || str == "0" || str == "f") {
         return {type_id, 0};
       }
-      throw Exception("Boolean value format error.");
+      throw Exception(ExceptionType::CONVERSION, "Boolean value format error.");
     }
     case TypeId::TINYINT: {
       str = value.ToString();
-      int8_t tinyint = 0;
+      int tinyint = 0;
       try {
-        tinyint = static_cast<int8_t>(stoi(str));
-      } catch (std::out_of_range &e) {
+        tinyint = stoi(str);
+      } catch (const std::out_of_range &) {
+        throw Exception(ExceptionType::OUT_OF_RANGE, "Numeric value out of range.");
+      } catch (const std::invalid_argument &) {
+        throw Exception(ExceptionType::CONVERSION, "Invalid numeric input syntax.");
+      }
+      if (tinyint < BUSTUB_INT8_MIN || tinyint > BUSTUB_INT8_MAX) {
         throw Exception(ExceptionType::OUT_OF_RANGE, "Numeric value out of range.");
       }
-      if (tinyint < BUSTUB_INT8_MIN) {
-        throw Exception(ExceptionType::OUT_OF_RANGE, "Numeric value out of range.");
-      }
-      return {type_id, tinyint};
+      return {type_id, static_cast<int8_t>(tinyint)};
     }
     case TypeId::SMALLINT: {
       str = value.ToString();
-      int16_t smallint = 0;
+      int smallint = 0;
       try {
-        smallint = static_cast<int16_t>(stoi(str));
-      } catch (std::out_of_range &e) {
+        smallint = stoi(str);
+      } catch (const std::out_of_range &) {
+        throw Exception(ExceptionType::OUT_OF_RANGE, "Numeric value out of range.");
+      } catch (const std::invalid_argument &) {
+        throw Exception(ExceptionType::CONVERSION, "Invalid numeric input syntax.");
+      }
+      if (smallint < BUSTUB_INT16_MIN || smallint > BUSTUB_INT16_MAX) {
         throw Exception(ExceptionType::OUT_OF_RANGE, "Numeric value out of range.");
       }
-      if (smallint < BUSTUB_INT16_MIN) {
-        throw Exception(ExceptionType::OUT_OF_RANGE, "Numeric value out of range.");
-      }
-      return {type_id, smallint};
+      return {type_id, static_cast<int16_t>(smallint)};
     }
     case TypeId::INTEGER: {
       str = value.ToString();
       int32_t integer = 0;
       try {
         integer = stoi(str);
-      } catch (std::out_of_range &e) {
+      } catch (const std::out_of_range &) {
         throw Exception(ExceptionType::OUT_OF_RANGE, "Numeric value out of range.");
+      } catch (const std::invalid_argument &) {
+        throw Exception(ExceptionType::CONVERSION, "Invalid numeric input syntax.");
       }
       if (integer > BUSTUB_INT32_MAX || integer < BUSTUB_INT32_MIN) {
         throw Exception(ExceptionType::OUT_OF_RANGE, "Numeric value out of range.");
@@ -220,8 +226,10 @@ auto VarlenType::CastAs(const Value &value, const TypeId type_id) const -> Value
       int64_t bigint = 0;
       try {
         bigint = stoll(str);
-      } catch (std::out_of_range &e) {
+      } catch (const std::out_of_range &) {
         throw Exception(ExceptionType::OUT_OF_RANGE, "Numeric value out of range.");
+      } catch (const std::invalid_argument &) {
+        throw Exception(ExceptionType::CONVERSION, "Invalid numeric input syntax.");
       }
       if (bigint > BUSTUB_INT64_MAX || bigint < BUSTUB_INT64_MIN) {
         throw Exception(ExceptionType::OUT_OF_RANGE, "Numeric value out of range.");
@@ -233,8 +241,10 @@ auto VarlenType::CastAs(const Value &value, const TypeId type_id) const -> Value
       double res = 0;
       try {
         res = stod(str);
-      } catch (std::out_of_range &e) {
+      } catch (const std::out_of_range &) {
         throw Exception(ExceptionType::OUT_OF_RANGE, "Numeric value out of range.");
+      } catch (const std::invalid_argument &) {
+        throw Exception(ExceptionType::CONVERSION, "Invalid numeric input syntax.");
       }
       if (res > BUSTUB_DECIMAL_MAX || res < BUSTUB_DECIMAL_MIN) {
         throw Exception(ExceptionType::OUT_OF_RANGE, "Numeric value out of range.");
@@ -246,6 +256,6 @@ auto VarlenType::CastAs(const Value &value, const TypeId type_id) const -> Value
     default:
       break;
   }
-  throw Exception("VARCHAR is not coercable to " + TypeIdToString(type_id));
+  throw Exception(ExceptionType::CONVERSION, "VARCHAR is not coercable to " + TypeIdToString(type_id));
 }
 }  // namespace bustub

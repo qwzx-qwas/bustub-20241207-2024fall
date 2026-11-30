@@ -60,7 +60,8 @@ auto Planner::PlanTableRef(const BoundTableRef &table_ref) -> AbstractPlanNodeRe
     default:
       break;
   }
-  throw Exception(fmt::format("the table ref type {} is not supported in planner yet", table_ref.type_));
+  throw Exception(ExceptionType::SQL_INPUT,
+                  fmt::format("the table ref type {} is not supported in planner yet", table_ref.type_));
 }
 
 auto Planner::PlanSubquery(const BoundSubqueryRef &table_ref, const std::string &alias) -> AbstractPlanNodeRef {
@@ -103,7 +104,7 @@ auto Planner::PlanBaseTableRef(const BoundBaseTableRef &table_ref) -> AbstractPl
       return std::make_shared<MockScanPlanNode>(std::make_shared<Schema>(SeqScanPlanNode::InferScanSchema(table_ref)),
                                                 table->name_);
     }
-    throw bustub::Exception(fmt::format("unsupported internal table: {}", table->name_));
+    throw bustub::Exception(ExceptionType::SQL_INPUT, fmt::format("unsupported internal table: {}", table->name_));
   }
   // Otherwise, plan as normal SeqScan.
   return std::make_shared<SeqScanPlanNode>(std::make_shared<Schema>(SeqScanPlanNode::InferScanSchema(table_ref)),

@@ -42,7 +42,8 @@ void Planner::PlanQuery(const BoundStatement &statement) {
       return;
     }
     default:
-      throw Exception(fmt::format("the statement {} is not supported in planner yet", statement.type_));
+      throw Exception(ExceptionType::SQL_INPUT,
+                      fmt::format("the statement {} is not supported in planner yet", statement.type_));
   }
 }
 
@@ -61,7 +62,7 @@ auto Planner::MakeOutputSchema(const std::vector<std::pair<std::string, TypeId>>
 
 void PlannerContext::AddAggregation(std::unique_ptr<BoundExpression> expr) {
   if (!allow_aggregation_) {
-    throw bustub::Exception("AggCall not allowed in this position");
+    throw bustub::Exception(ExceptionType::SQL_INPUT, "AggCall not allowed in this position");
   }
   aggregations_.push_back(std::move(expr));
 }

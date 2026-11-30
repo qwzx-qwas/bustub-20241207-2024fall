@@ -24,6 +24,7 @@
 #include "distributed/client.h"
 #include "distributed/client_protocol.h"
 #include "distributed/session_table.h"
+#include "distributed/sql_request_error.h"
 #include "gtest/gtest.h"
 
 namespace bustub {
@@ -420,6 +421,22 @@ TEST(ClientProtocolTest, RejectsCorruptionDirectionAndInvalidFields) {
                    {1, ClientResponseStatus::OK, 1, false, std::nullopt, "", 1, 1, 1, 1, 2, std::nullopt, {}}),
                std::runtime_error);
   EXPECT_THROW(ClientQueryResultCodec::Encode({{"a", "b"}, {{"only-one"}}}), std::runtime_error);
+}
+
+TEST(ClientProtocolTest, QueryResultLimitsAreSqlErrorsButBrokenShapeIsInternal) {
+  ClientQueryResultV1 oversized;
+  oversized.columns_.resize(10001, "column");
+  EXPECT_THROW(ClientQueryResultCodec::Encode(oversized), SqlRequestError);
+  oversized.columns_ = {"value"};
+  oversized.rows_ = {{std::string(ClientQueryResultCodec::MAX_RESULT_BYTES, 'x')}};
+  EXPECT_THROW(ClientQueryResultCodec::Encode(oversized), SqlRequestError);
+  try {
+    ClientQueryResultCodec::Encode({{"a", "b"}, {{"one"}}});
+    FAIL() << "invalid engine result shape was accepted";
+  } catch (const SqlRequestError &) {
+    FAIL() << "invalid engine result shape was classified as SQL";
+  } catch (const std::runtime_error &) {
+  }
 }
 
 }  // namespace bustub

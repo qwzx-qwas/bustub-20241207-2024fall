@@ -35,7 +35,8 @@ auto Planner::GetAggCallFromFactory(const std::string &func_name, std::vector<Ab
       return {AggregationType::CountAggregate, {std::move(expr)}};
     }
   }
-  throw Exception(fmt::format("unsupported agg_call {} with {} args", func_name, args.size()));
+  throw Exception(ExceptionType::SQL_INPUT,
+                  fmt::format("unsupported agg_call {} with {} args", func_name, args.size()));
 }
 
 // NOLINTNEXTLINE - weird error on clang-tidy.
@@ -64,7 +65,8 @@ auto Planner::GetWindowAggCallFromFactory(const std::string &func_name, std::vec
       return {WindowFunctionType::CountAggregate, {std::move(expr)}};
     }
   }
-  throw Exception(fmt::format("unsupported window_call {} with {} args", func_name, args.size()));
+  throw Exception(ExceptionType::SQL_INPUT,
+                  fmt::format("unsupported window_call {} with {} args", func_name, args.size()));
 }
 
 auto Planner::GetBinaryExpressionFromFactory(const std::string &op_name, AbstractExpressionRef left,
@@ -101,7 +103,7 @@ auto Planner::GetBinaryExpressionFromFactory(const std::string &op_name, Abstrac
     return std::make_shared<LogicExpression>(std::move(left), std::move(right), LogicType::Or);
   }
 
-  throw Exception(fmt::format("binary op {} not supported in planner yet", op_name));
+  throw Exception(ExceptionType::SQL_INPUT, fmt::format("binary op {} not supported in planner yet", op_name));
 }
 
 auto Planner::PlanFuncCall(const BoundFuncCall &expr, const std::vector<AbstractPlanNodeRef> &children)

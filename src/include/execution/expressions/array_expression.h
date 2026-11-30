@@ -36,7 +36,7 @@ class ArrayExpression : public AbstractExpression {
     for (const auto &expr : children_) {
       auto val = expr->Evaluate(tuple, schema);
       if (val.GetTypeId() != TypeId::DECIMAL) {
-        throw Exception("vector value can only be constructed from decimal type");
+        throw Exception(ExceptionType::MISMATCH_TYPE, "vector value can only be constructed from decimal type");
       }
       values.emplace_back(val.GetAs<double>());
     }
@@ -50,7 +50,7 @@ class ArrayExpression : public AbstractExpression {
     for (const auto &expr : children_) {
       auto val = expr->EvaluateJoin(left_tuple, left_schema, right_tuple, right_schema);
       if (val.GetTypeId() != TypeId::DECIMAL) {
-        throw Exception("vector value can only be constructed from decimal type");
+        throw Exception(ExceptionType::MISMATCH_TYPE, "vector value can only be constructed from decimal type");
       }
       values.emplace_back(val.GetAs<double>());
     }

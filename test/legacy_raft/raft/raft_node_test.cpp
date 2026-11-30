@@ -25,6 +25,7 @@
 #include "../../../src/raft/snapshot_tasks.h"
 #include "../recovery/power_loss_storage.h"  // NOLINT(build/include_subdir)
 #include "common/byte_codec.h"
+#include "distributed/sql_request_error.h"
 #include "gtest/gtest.h"
 #include "raft/in_memory_raft_transport.h"
 #include "raft/persistent_state.h"
@@ -34,6 +35,9 @@ namespace bustub {
 
 class RaftNodeTestPeer {
  public:
+  static void ReplaceMachine(RaftNode &node, std::shared_ptr<RaftStateMachine> machine) {
+    node.state_machine_ = std::move(machine);
+  }
   static void AdvanceDurableCommitWithoutApply(SynchronousTestNode *node, uint64_t commit_index) {
     node->stable_store_->Update(node->hard_state_.current_term_, node->hard_state_.voted_for_, commit_index);
     node->hard_state_ = node->stable_store_->State();
@@ -1370,21 +1374,22 @@ TEST(RaftNodeTest, FailedLocalProposalAppendSendsNothingAndCannotCommit) {
   }
 }
 
-TEST(RaftNodeTest, ProposalPayloadAdmissionRejectsMalformedAndWrongTypeWithoutAppending) {
-  FaultInjectedNode fixture("proposal-payload-admission");
-  fixture.ElectReady();
-  fixture.Storage().ResetEventHistory();
-  const auto valid_kv = KvCommandCodec::Encode({1, KvOperation::PUT, "admission", "must-not-append"});
-
-  EXPECT_THROW(fixture.Node().Propose(EntryType::KV_COMMAND, {std::byte{0x01}, std::byte{0x02}}), std::runtime_error);
-  EXPECT_THROW(fixture.Node().Propose(EntryType::COMMAND_BATCH, valid_kv), std::runtime_error);
-
-  EXPECT_EQ(fixture.Node().Role(), RaftRole::LEADER);
-  EXPECT_EQ(fixture.Node().CommitIndex(), 1);
-  EXPECT_EQ(fixture.Node().LastApplied(), 1);
-  EXPECT_EQ(fixture.Node().Log().LastLogIndex(), 1);
-  EXPECT_EQ(fixture.Transport().Pending(), 0);
-  EXPECT_TRUE(fixture.Storage().Events().empty());
+TEST(RaftNodeTest, ProposalPayloadCorruptionFailStopsWithoutAppending) {
+  for (const bool wrong_type : {false, true}) {
+    FaultInjectedNode fixture(wrong_type ? "proposal-wrong-type" : "proposal-malformed");
+    fixture.ElectReady();
+    fixture.Storage().ResetEventHistory();
+    const auto payload = wrong_type ? KvCommandCodec::Encode({1, KvOperation::PUT, "admission", "must-not-append"})
+                                    : std::vector<std::byte>{std::byte{0x01}, std::byte{0x02}};
+    EXPECT_THROW(fixture.Node().Propose(wrong_type ? EntryType::COMMAND_BATCH : EntryType::KV_COMMAND, payload),
+                 std::runtime_error);
+    EXPECT_EQ(fixture.Node().Role(), RaftRole::STOPPED);
+    EXPECT_EQ(fixture.Node().CommitIndex(), 1);
+    EXPECT_EQ(fixture.Node().LastApplied(), 1);
+    EXPECT_EQ(fixture.Node().Log().LastLogIndex(), 1);
+    EXPECT_EQ(fixture.Transport().Pending(), 0);
+    EXPECT_TRUE(fixture.Storage().Events().empty());
+  }
 }
 
 TEST(RaftNodeTest, IndependentProposalsCanBeDurableBeforeQuorum) {
@@ -2205,6 +2210,88 @@ TEST(RaftNodeTest, OneWayResponseLossCannotCompleteReadIndex) {
   ASSERT_TRUE(cluster.Node(1).StartReadIndex(21));
   cluster.Transport().DeliverAll();
   EXPECT_EQ(cluster.Node(1).TakeReadIndex(21), 1);
+}
+
+TEST(RaftNodeTest, BatchRefusalIsPerEntryAndAttemptIdsSurviveIndexReuseAndTerms) {
+  ThreeNodeKvCluster cluster("proposal-attempts");
+  cluster.ElectOne();
+  class ValidationMachine : public KvStateMachine {
+   public:
+    explicit ValidationMachine(const KvStateMachine &base) : KvStateMachine(base) {}
+    auto IndependentProposalPrefix(const std::vector<ReplicatedLogEntry> &entries) const -> size_t override {
+      return entries.size();
+    }
+    void ValidateProposalPayload(EntryType type, const std::vector<std::byte> &payload) const override {
+      KvStateMachine::ValidateProposalPayload(type, payload);
+      if (KvCommandCodec::Decode(payload).key_ == "bad") throw SqlRequestError("invalid member");
+    }
+  };
+  RaftNodeTestPeer::ReplaceMachine(cluster.Node(1), std::make_shared<ValidationMachine>(cluster.Machine(1)));
+  auto entries = [](bool bad) {
+    std::vector<ReplicatedLogEntry> result;
+    for (const auto *key : {"one", bad ? "bad" : "two", "three"})
+      result.push_back({1, 0, 0, EntryType::KV_COMMAND, KvCommandCodec::Encode({1, KvOperation::PUT, key, "value"})});
+    return result;
+  };
+  auto rejected = entries(true);
+  const auto first = cluster.Node(1).ProposeBatch(rejected);
+  ASSERT_TRUE(first);
+  cluster.Node(1).AwaitIdle();
+  EXPECT_EQ(cluster.Node(1).LastLogIndex(), first->first_index_ - 1);
+  for (size_t offset : {0U, 2U}) {
+    const auto result = cluster.Node(1).TakeProposalResult(first->attempt_id_, offset);
+    ASSERT_TRUE(result);
+    EXPECT_EQ(result->status_, ProposalEntryStatus::Retryable);
+    EXPECT_FALSE(result->error_);
+  }
+  // Leave the old rejection unconsumed while the same log indexes are reused.
+  auto valid = entries(false);
+  const auto second = cluster.Node(1).ProposeBatch(valid);
+  ASSERT_TRUE(second);
+  EXPECT_EQ(second->first_index_, first->first_index_);
+  EXPECT_GT(second->attempt_id_, first->attempt_id_);
+  cluster.Node(1).AwaitIdle();
+  cluster.Transport().DeliverAll();
+  EXPECT_EQ(cluster.Node(1).PublishedAppliedIndex(), second->first_index_ + 2);
+  EXPECT_FALSE(cluster.Node(1).TakeProposalResult(second->attempt_id_, 1));
+  const auto refusal = cluster.Node(1).TakeProposalResult(first->attempt_id_, 1);
+  ASSERT_TRUE(refusal);
+  EXPECT_EQ(refusal->status_, ProposalEntryStatus::Rejected);
+  EXPECT_THROW(std::rethrow_exception(refusal->error_), SqlRequestError);
+  EXPECT_FALSE(cluster.Node(1).TakeProposalResult(first->attempt_id_, 1));
+  const auto term = cluster.Node(1).CurrentTerm();
+  cluster.Node(1).Receive(
+      2, RequestVoteRequest{term + 1, 2, cluster.Node(1).LastLogIndex(), cluster.Node(1).LastLogTerm()});
+  cluster.Node(1).Tick(2000);
+  cluster.Transport().DeliverAll();
+  ASSERT_TRUE(cluster.Node(1).LeaderReady());
+  auto next = entries(false);
+  const auto third = cluster.Node(1).ProposeBatch(next);
+  ASSERT_TRUE(third);
+  EXPECT_GT(third->attempt_id_, second->attempt_id_);
+  cluster.Node(1).AwaitIdle();
+}
+
+TEST(RaftNodeTest, InternalValidationFailureFailStopsBeforeAppending) {
+  ThreeNodeKvCluster cluster("proposal-internal");
+  cluster.ElectOne();
+  class BrokenMachine : public KvStateMachine {
+   public:
+    explicit BrokenMachine(const KvStateMachine &base) : KvStateMachine(base) {}
+    void ValidateProposalPayload(EntryType, const std::vector<std::byte> &) const override {
+      throw std::runtime_error("corrupt primary index");
+    }
+  };
+  RaftNodeTestPeer::ReplaceMachine(cluster.Node(1), std::make_shared<BrokenMachine>(cluster.Machine(1)));
+  const auto tip = cluster.Node(1).LastLogIndex();
+  std::vector<ReplicatedLogEntry> entries{
+      {1, 0, 0, EntryType::KV_COMMAND, KvCommandCodec::Encode({1, KvOperation::PUT, "key", "value"})}};
+  const auto attempt = cluster.Node(1).ProposeBatch(entries);
+  ASSERT_TRUE(attempt);
+  EXPECT_THROW(cluster.Node(1).AwaitIdle(), std::runtime_error);
+  EXPECT_EQ(cluster.Node(1).Role(), RaftRole::STOPPED);
+  EXPECT_EQ(cluster.Node(1).LastLogIndex(), tip);
+  EXPECT_FALSE(cluster.Node(1).TakeProposalResult(attempt->attempt_id_, 0));
 }
 
 }  // namespace bustub

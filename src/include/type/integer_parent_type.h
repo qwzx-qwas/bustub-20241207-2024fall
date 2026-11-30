@@ -11,7 +11,9 @@
 //===----------------------------------------------------------------------===//
 
 #pragma once
+#include <limits>
 #include <string>
+#include <type_traits>
 #include "common/exception.h"
 #include "type/numeric_type.h"
 
@@ -77,69 +79,35 @@ class IntegerParentType : public NumericType {
 
 template <class T1, class T2>
 auto IntegerParentType::AddValue(const Value &left, const Value &right) const -> Value {
-  auto x = left.GetAs<T1>();
-  auto y = right.GetAs<T2>();
-  auto sum1 = static_cast<T1>(x + y);
-  auto sum2 = static_cast<T2>(x + y);
-
-  if ((x + y) != sum1 && (x + y) != sum2) {
+  using Result = std::conditional_t<(sizeof(T1) >= sizeof(T2)), T1, T2>;
+  Result result;
+  if (__builtin_add_overflow(left.GetAs<T1>(), right.GetAs<T2>(), &result) ||
+      result == std::numeric_limits<Result>::min()) {
     throw Exception(ExceptionType::OUT_OF_RANGE, "Numeric value out of range.");
   }
-  // Overflow detection
-  if (sizeof(x) >= sizeof(y)) {
-    if ((x > 0 && y > 0 && sum1 < 0) || (x < 0 && y < 0 && sum1 > 0)) {
-      throw Exception(ExceptionType::OUT_OF_RANGE, "Numeric value out of range.");
-    }
-    return Value(left.GetTypeId(), sum1);
-  }
-  if ((x > 0 && y > 0 && sum2 < 0) || (x < 0 && y < 0 && sum2 > 0)) {
-    throw Exception(ExceptionType::OUT_OF_RANGE, "Numeric value out of range.");
-  }
-  return Value(right.GetTypeId(), sum2);
+  return Value(sizeof(T1) >= sizeof(T2) ? left.GetTypeId() : right.GetTypeId(), result);
 }
 
 template <class T1, class T2>
 auto IntegerParentType::SubtractValue(const Value &left, const Value &right) const -> Value {
-  auto x = left.GetAs<T1>();
-  auto y = right.GetAs<T2>();
-  auto diff1 = static_cast<T1>(x - y);
-  auto diff2 = static_cast<T2>(x - y);
-  if ((x - y) != diff1 && (x - y) != diff2) {
+  using Result = std::conditional_t<(sizeof(T1) >= sizeof(T2)), T1, T2>;
+  Result result;
+  if (__builtin_sub_overflow(left.GetAs<T1>(), right.GetAs<T2>(), &result) ||
+      result == std::numeric_limits<Result>::min()) {
     throw Exception(ExceptionType::OUT_OF_RANGE, "Numeric value out of range.");
   }
-  // Overflow detection
-  if (sizeof(x) >= sizeof(y)) {
-    if ((x > 0 && y < 0 && diff1 < 0) || (x < 0 && y > 0 && diff1 > 0)) {
-      throw Exception(ExceptionType::OUT_OF_RANGE, "Numeric value out of range.");
-    }
-    return Value(left.GetTypeId(), diff1);
-  }
-  if ((x > 0 && y < 0 && diff2 < 0) || (x < 0 && y > 0 && diff2 > 0)) {
-    throw Exception(ExceptionType::OUT_OF_RANGE, "Numeric value out of range.");
-  }
-  return Value(right.GetTypeId(), diff2);
+  return Value(sizeof(T1) >= sizeof(T2) ? left.GetTypeId() : right.GetTypeId(), result);
 }
 
 template <class T1, class T2>
 auto IntegerParentType::MultiplyValue(const Value &left, const Value &right) const -> Value {
-  auto x = left.GetAs<T1>();
-  auto y = right.GetAs<T2>();
-  auto prod1 = static_cast<T1>(x * y);
-  auto prod2 = static_cast<T2>(x * y);
-  if ((x * y) != prod1 && (x * y) != prod2) {
+  using Result = std::conditional_t<(sizeof(T1) >= sizeof(T2)), T1, T2>;
+  Result result;
+  if (__builtin_mul_overflow(left.GetAs<T1>(), right.GetAs<T2>(), &result) ||
+      result == std::numeric_limits<Result>::min()) {
     throw Exception(ExceptionType::OUT_OF_RANGE, "Numeric value out of range.");
   }
-  // Overflow detection
-  if (sizeof(x) >= sizeof(y)) {
-    if ((y != 0 && prod1 / y != x)) {
-      throw Exception(ExceptionType::OUT_OF_RANGE, "Numeric value out of range.");
-    }
-    return Value(left.GetTypeId(), prod1);
-  }
-  if (y != 0 && prod2 / y != x) {
-    throw Exception(ExceptionType::OUT_OF_RANGE, "Numeric value out of range.");
-  }
-  return Value(right.GetTypeId(), prod2);
+  return Value(sizeof(T1) >= sizeof(T2) ? left.GetTypeId() : right.GetTypeId(), result);
 }
 
 template <class T1, class T2>

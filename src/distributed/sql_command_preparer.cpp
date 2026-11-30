@@ -46,7 +46,7 @@ auto SqlValueErrors(F &&evaluate) -> decltype(evaluate()) {
   try {
     return evaluate();
   } catch (const Exception &error) {
-    if (error.GetType() == ExceptionType::OUT_OF_MEMORY || error.GetType() == ExceptionType::EXECUTION) {
+    if (!IsSqlClientException(error)) {
       throw;
     }
     throw SqlRequestError(error.what());

@@ -41,7 +41,7 @@ class StringExpression : public AbstractExpression {
       : AbstractExpression({std::move(arg)}, Column{"<val>", TypeId::VARCHAR, 256 /* hardcode max length */}),
         expr_type_{expr_type} {
     if (GetChildAt(0)->GetReturnType().GetType() != TypeId::VARCHAR) {
-      throw Exception("string expression expects a VARCHAR argument");
+      throw Exception(ExceptionType::MISMATCH_TYPE, "string expression expects a VARCHAR argument");
     }
   }
 

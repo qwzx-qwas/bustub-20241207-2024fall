@@ -78,7 +78,7 @@ auto TinyintType::Add(const Value &left, const Value &right) const -> Value {
 
   TINYINT_MODIFY_FUNC(AddValue, +);  // NOLINT
 
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto TinyintType::Subtract(const Value &left, const Value &right) const -> Value {
@@ -90,7 +90,7 @@ auto TinyintType::Subtract(const Value &left, const Value &right) const -> Value
 
   TINYINT_MODIFY_FUNC(SubtractValue, -);  // NOLINT
 
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto TinyintType::Multiply(const Value &left, const Value &right) const -> Value {
@@ -102,7 +102,7 @@ auto TinyintType::Multiply(const Value &left, const Value &right) const -> Value
 
   TINYINT_MODIFY_FUNC(MultiplyValue, *);  // NOLINT
 
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto TinyintType::Divide(const Value &left, const Value &right) const -> Value {
@@ -118,7 +118,7 @@ auto TinyintType::Divide(const Value &left, const Value &right) const -> Value {
 
   TINYINT_MODIFY_FUNC(DivideValue, /);  // NOLINT
 
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto TinyintType::Modulo(const Value &left, const Value &right) const -> Value {
@@ -151,7 +151,7 @@ auto TinyintType::Modulo(const Value &left, const Value &right) const -> Value {
       break;
   }
 
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto TinyintType::Sqrt(const Value &val) const -> Value {
@@ -165,7 +165,7 @@ auto TinyintType::Sqrt(const Value &val) const -> Value {
   }
   return {TypeId::DECIMAL, std::sqrt(val.value_.tinyint_)};
 
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto TinyintType::OperateNull(const Value &left __attribute__((unused)), const Value &right) const -> Value {
@@ -183,7 +183,7 @@ auto TinyintType::OperateNull(const Value &left __attribute__((unused)), const V
     default:
       break;
   }
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto TinyintType::CompareEquals(const Value &left, const Value &right) const -> CmpBool {
@@ -196,7 +196,7 @@ auto TinyintType::CompareEquals(const Value &left, const Value &right) const -> 
 
   TINYINT_COMPARE_FUNC(==);  // NOLINT
 
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto TinyintType::CompareNotEquals(const Value &left, const Value &right) const -> CmpBool {
@@ -208,7 +208,7 @@ auto TinyintType::CompareNotEquals(const Value &left, const Value &right) const 
 
   TINYINT_COMPARE_FUNC(!=);  // NOLINT
 
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto TinyintType::CompareLessThan(const Value &left, const Value &right) const -> CmpBool {
@@ -220,7 +220,7 @@ auto TinyintType::CompareLessThan(const Value &left, const Value &right) const -
 
   TINYINT_COMPARE_FUNC(<);  // NOLINT
 
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto TinyintType::CompareLessThanEquals(const Value &left, const Value &right) const -> CmpBool {
@@ -232,7 +232,7 @@ auto TinyintType::CompareLessThanEquals(const Value &left, const Value &right) c
 
   TINYINT_COMPARE_FUNC(<=);  // NOLINT
 
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto TinyintType::CompareGreaterThan(const Value &left, const Value &right) const -> CmpBool {
@@ -244,7 +244,7 @@ auto TinyintType::CompareGreaterThan(const Value &left, const Value &right) cons
 
   TINYINT_COMPARE_FUNC(>);  // NOLINT
 
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto TinyintType::CompareGreaterThanEquals(const Value &left, const Value &right) const -> CmpBool {
@@ -256,7 +256,7 @@ auto TinyintType::CompareGreaterThanEquals(const Value &left, const Value &right
 
   TINYINT_COMPARE_FUNC(>=);  // NOLINT
 
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto TinyintType::ToString(const Value &val) const -> std::string {
@@ -324,6 +324,6 @@ auto TinyintType::CastAs(const Value &val, const TypeId type_id) const -> Value 
     default:
       break;
   }
-  throw Exception("tinyint is not coercable to " + Type::TypeIdToString(type_id));
+  throw Exception(ExceptionType::CONVERSION, "tinyint is not coercable to " + Type::TypeIdToString(type_id));
 }
 }  // namespace bustub

@@ -79,7 +79,7 @@ auto DecimalType::Add(const Value &left, const Value &right) const -> Value {
   }
 
   DECIMAL_MODIFY_FUNC(+);  // NOLINT
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto DecimalType::Subtract(const Value &left, const Value &right) const -> Value {
@@ -91,7 +91,7 @@ auto DecimalType::Subtract(const Value &left, const Value &right) const -> Value
 
   DECIMAL_MODIFY_FUNC(-);  // NOLINT
 
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto DecimalType::Multiply(const Value &left, const Value &right) const -> Value {
@@ -102,7 +102,7 @@ auto DecimalType::Multiply(const Value &left, const Value &right) const -> Value
   }
 
   DECIMAL_MODIFY_FUNC(*);  // NOLINT
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto DecimalType::Divide(const Value &left, const Value &right) const -> Value {
@@ -118,7 +118,7 @@ auto DecimalType::Divide(const Value &left, const Value &right) const -> Value {
 
   DECIMAL_MODIFY_FUNC(/);  // NOLINT
 
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto DecimalType::Modulo(const Value &left, const Value &right) const -> Value {
@@ -149,7 +149,7 @@ auto DecimalType::Modulo(const Value &left, const Value &right) const -> Value {
     default:
       break;
   }
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto DecimalType::Min(const Value &left, const Value &right) const -> Value {
@@ -203,7 +203,7 @@ auto DecimalType::CompareEquals(const Value &left, const Value &right) const -> 
 
   DECIMAL_COMPARE_FUNC(==);  // NOLINT
 
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto DecimalType::CompareNotEquals(const Value &left, const Value &right) const -> CmpBool {
@@ -215,7 +215,7 @@ auto DecimalType::CompareNotEquals(const Value &left, const Value &right) const 
 
   DECIMAL_COMPARE_FUNC(!=);  // NOLINT
 
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto DecimalType::CompareLessThan(const Value &left, const Value &right) const -> CmpBool {
@@ -227,7 +227,7 @@ auto DecimalType::CompareLessThan(const Value &left, const Value &right) const -
 
   DECIMAL_COMPARE_FUNC(<);  // NOLINT
 
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto DecimalType::CompareLessThanEquals(const Value &left, const Value &right) const -> CmpBool {
@@ -239,7 +239,7 @@ auto DecimalType::CompareLessThanEquals(const Value &left, const Value &right) c
 
   DECIMAL_COMPARE_FUNC(<=);  // NOLINT
 
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto DecimalType::CompareGreaterThan(const Value &left, const Value &right) const -> CmpBool {
@@ -251,7 +251,7 @@ auto DecimalType::CompareGreaterThan(const Value &left, const Value &right) cons
 
   DECIMAL_COMPARE_FUNC(>);  // NOLINT
 
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto DecimalType::CompareGreaterThanEquals(const Value &left, const Value &right) const -> CmpBool {
@@ -263,7 +263,7 @@ auto DecimalType::CompareGreaterThanEquals(const Value &left, const Value &right
 
   DECIMAL_COMPARE_FUNC(>=);  // NOLINT
 
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto DecimalType::CastAs(const Value &val, const TypeId type_id) const -> Value {
@@ -316,7 +316,7 @@ auto DecimalType::CastAs(const Value &val, const TypeId type_id) const -> Value 
     default:
       break;
   }
-  throw Exception("DECIMAL is not coercable to " + Type::TypeIdToString(type_id));
+  throw Exception(ExceptionType::CONVERSION, "DECIMAL is not coercable to " + Type::TypeIdToString(type_id));
 }
 
 auto DecimalType::ToString(const Value &val) const -> std::string {

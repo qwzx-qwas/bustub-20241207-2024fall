@@ -83,7 +83,8 @@ auto Binder::BindWindowFrame(duckdb_libpgquery::PGWindowDef *window_spec, std::u
     -> std::unique_ptr<BoundWindow> {
   if ((window_spec->frameOptions & FRAMEOPTION_END_UNBOUNDED_PRECEDING) != 0 ||
       (window_spec->frameOptions & FRAMEOPTION_START_UNBOUNDED_FOLLOWING) != 0) {
-    throw Exception("Window frames starting with unbounded following or ending in unbounded preceding make no sense");
+    throw Exception(ExceptionType::SQL_INPUT,
+                    "Window frames starting with unbounded following or ending in unbounded preceding make no sense");
   }
 
   const bool range_mode = (window_spec->frameOptions & FRAMEOPTION_RANGE) != 0;

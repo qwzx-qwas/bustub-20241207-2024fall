@@ -100,6 +100,12 @@ class RaftStateMachine {
   virtual ~RaftStateMachine() = default;
   /** Read-only admission check that must complete before a proposal is appended. */
   virtual void ValidateProposalPayload(EntryType type, const std::vector<std::byte> &payload) const = 0;
+  /** Entries beyond this prefix depend on earlier, uncommitted proposals and
+   * must be retried after publication, never durably rejected. State machines
+   * with cross-entry preconditions override this; plain KV writes are independent. */
+  virtual auto IndependentProposalPrefix(const std::vector<ReplicatedLogEntry> &entries) const -> size_t {
+    return entries.size();
+  }
   virtual void Apply(const ReplicatedLogEntry &entry) = 0;
   virtual auto LastApplied() const -> uint64_t = 0;
   /** Optional durable local base, validated against the committed Raft history. */

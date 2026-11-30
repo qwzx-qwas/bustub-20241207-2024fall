@@ -27,10 +27,12 @@ class SynchronousTestNode : public RaftNode {
     AwaitIdle();
   }
   auto Propose(EntryType type, std::vector<std::byte> payload) -> std::optional<uint64_t> {
-    const auto result = RaftNode::Propose(type, std::move(payload));
+    uint64_t attempt = 0;
+    const auto result = RaftNode::Propose(type, std::move(payload), &attempt);
     AwaitIdle();
     if (result)
-      if (auto error = TakeProposalError(*result)) std::rethrow_exception(error);
+      if (auto outcome = TakeProposalResult(attempt, 0); outcome && outcome->error_)
+        std::rethrow_exception(outcome->error_);
     return result;
   }
   auto StartReadIndex(uint64_t context) -> bool {

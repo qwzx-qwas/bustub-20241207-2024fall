@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "distributed/node.h"
+#include "storage/disk/storage_error_policy.h"
 
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -313,6 +314,7 @@ void DistributedNode::Start() {
     });
     raft_node_->ClearSnapshotQuotaDeferred();
     snapshot_draining_ = false;
+    stopping_.store(false, std::memory_order_release);
     running_ = true;
     tick_thread_ = std::thread([this] { TickLoop(); });
     client_thread_ = std::thread([this] { ClientLoop(); });
@@ -345,6 +347,7 @@ void DistributedNode::Start() {
 }
 
 void DistributedNode::Stop() {
+  stopping_.store(true, std::memory_order_release);
   if (!running_.exchange(false)) {
     return;
   }
@@ -399,8 +402,18 @@ void DistributedNode::Stop() {
     raft_node_->Drain();
     state_machine_->DrainCheckpoint();
   } catch (...) {
-    std::lock_guard lock(mutex_);
-    fatal_error_ = std::current_exception();
+    const auto error = std::current_exception();
+    if (!IsExpectedShutdownError(error, stopping_.load(std::memory_order_acquire))) {
+      std::lock_guard lock(mutex_);
+      fatal_error_ = error;
+      try {
+        std::rethrow_exception(error);
+      } catch (const std::exception &e) {
+        RecordFatal("stop_drain", &e);
+      } catch (...) {
+        RecordFatal("stop_drain", nullptr);
+      }
+    }
   }
 }
 
@@ -572,6 +585,7 @@ void DistributedNode::ObservePerformanceWrite(ActiveWrite &active) {
 
 void DistributedNode::FinishWrite(const std::shared_ptr<ActiveWrite> &active, ClientResponseStatus status,
                                   std::vector<std::byte> bytes) {
+  static_cast<void>(raft_node_->TakeProposalResult(active->attempt_id_, active->proposal_offset_));
   ReleaseWrite(active);
   active->response_ = MakeResponse(active->request_id_, status, std::move(bytes));
   if (active->perf_.accepted_) {
@@ -621,10 +635,18 @@ void DistributedNode::ReconcileActiveWrite() {
     if (active->perf_.accepted_) ObservePerformanceWrite(*active);
     if (active->control_) {
       if (active->proposal_index_) {
-        if (raft_node_->PublishedAppliedIndex() >= active->proposal_index_)
+        if (auto result = raft_node_->TakeProposalResult(active->attempt_id_, active->proposal_offset_)) {
+          active->attempt_id_ = active->proposal_index_ = 0;
+          if (result->status_ == ProposalEntryStatus::Rejected) {
+            try {
+              std::rethrow_exception(result->error_);
+            } catch (const SqlRequestError &e) {
+              FinishWrite(active, ClientResponseStatus::REJECTED, ErrorPayload(e.what()));
+            }
+          }
+        } else if (raft_node_->PublishedAppliedIndex() >= active->proposal_index_) {
           FinishWrite(active, ClientResponseStatus::OK);
-        else if (auto error = raft_node_->TakeProposalError(active->proposal_index_))
-          std::rethrow_exception(error);
+        }
         continue;
       }
       if (!active->work_ && !active->prepared_) {
@@ -661,7 +683,9 @@ void DistributedNode::ReconcileActiveWrite() {
         std::vector<ReplicatedLogEntry> entries{{1, 0, 0, EntryType::COMMAND_BATCH, active->prepared_->bytes_}};
         const auto first = raft_node_->ProposeBatch(entries);
         if (first) {
-          active->proposal_index_ = *first;
+          active->proposal_index_ = first->first_index_;
+          active->attempt_id_ = first->attempt_id_;
+          active->proposal_offset_ = 0;
           active->prepared_.reset();
         }
       }
@@ -739,20 +763,25 @@ void DistributedNode::ReconcileActiveWrite() {
           FinishWrite(active, ClientResponseStatus::REJECTED, ErrorPayload(e.what()));
           continue;
         }
-      } catch (const std::exception &e) {
+      } catch (...) {
         active->work_.reset();
-        if (active->proposal_index_ != 0 || active->window_) throw;
-        FinishWrite(active, ClientResponseStatus::REJECTED, ErrorPayload(e.what()));
-        continue;
+        throw;
       }
     }
-    if (auto error = raft_node_->TakeProposalError(active->proposal_index_)) {
-      if (active->window_) std::rethrow_exception(error);
-      try {
-        std::rethrow_exception(error);
-      } catch (const std::exception &e) {
-        FinishWrite(active, ClientResponseStatus::REJECTED, ErrorPayload(e.what()));
+    if (auto result = raft_node_->TakeProposalResult(active->attempt_id_, active->proposal_offset_)) {
+      active->attempt_id_ = active->proposal_index_ = 0;
+      if (result->status_ == ProposalEntryStatus::Rejected) {
+        try {
+          std::rethrow_exception(result->error_);
+        } catch (const SqlRequestError &e) {
+          if (active->window_)
+            reject(e.what());
+          else
+            FinishWrite(active, ClientResponseStatus::REJECTED, ErrorPayload(e.what()));
+        }
       }
+      // Retryable entries keep their claims and session head until re-prepare.
+      // A durable rejection likewise owns its claims until REJECT is published.
       continue;
     }
     if (active->prepared_ && active->prepared_->disposition_ == RequestDisposition::RETRY_LAST) {
@@ -838,7 +867,9 @@ void DistributedNode::ReconcileActiveWrite() {
     const auto first = raft_node_->ProposeBatch(entries);
     if (!first) throw std::logic_error("proposal admission changed within protocol owner");
     for (size_t n = 0; n < ready.size(); ++n) {
-      ready[n]->proposal_index_ = *first + n;
+      ready[n]->proposal_index_ = first->first_index_ + n;
+      ready[n]->attempt_id_ = first->attempt_id_;
+      ready[n]->proposal_offset_ = n;
       ready[n]->prepared_.reset();
       if (ready[n]->perf_.accepted_) ObservePerformanceWrite(*ready[n]);
     }
@@ -926,6 +957,11 @@ void DistributedNode::ClientLoop() {
           } else if (connection.socket_.Partial() && std::chrono::steady_clock::now() - connection.socket_.Started() >
                      std::chrono::milliseconds(config_.client_timeout_ms_)) closed = true;
         }
+      } catch (const std::exception &error) {
+        std::clog << "CLIENT_CONNECTION_ERROR " << error.what() << '\n';
+        closed = true;
+      }
+      try {
         advance_reads |= connection.request_ && std::holds_alternative<ClientReadRequestV1>(*connection.request_);
         if (!closed && connection.request_ && !connection.response_ && !connection.socket_.HasOutput())
           connection.response_ = StepRequest(*connection.request_, *connection.state_);
@@ -941,6 +977,18 @@ void DistributedNode::ClientLoop() {
           } else if (std::chrono::steady_clock::now() - connection.state_->start_ >
                      std::chrono::milliseconds(config_.client_timeout_ms_)) closed = true;
         }
+      } catch (const std::exception &error) {
+        std::lock_guard lock(mutex_);
+        fatal_error_ = std::current_exception();
+        RecordFatal("client_request_or_response", &error);
+        closed = true;
+      } catch (...) {
+        std::lock_guard lock(mutex_);
+        fatal_error_ = std::current_exception();
+        RecordFatal("client_request_or_response", nullptr);
+        closed = true;
+      }
+      try {
         if (!closed && connection.socket_.HasOutput()) {
           const auto result = connection.socket_.Send();
           closed |= result == FramedSocket::Result::Closed;
@@ -951,7 +999,7 @@ void DistributedNode::ClientLoop() {
                    std::chrono::milliseconds(config_.client_timeout_ms_)) closed = true;
         }
       } catch (const std::exception &error) {
-        std::clog << "CLIENT_CONNECTION_ERROR " << error.what() << '\n';
+        // Socket send failures belong to this connection only.
         closed = true;
       }
       if (closed) it = connections.erase(it); else ++it;
@@ -1290,8 +1338,21 @@ auto DistributedNode::StepRead(const ClientReadRequestV1 &request, RequestState 
         response.read_timestamp_ = state.completed_->index_;
         return response;
       }
-    } catch (const std::exception &error) {
+    } catch (const SqlRequestError &error) {
       return MakeResponse(request.request_id_, ClientResponseStatus::REJECTED, ErrorPayload(error.what()));
+    } catch (...) {
+      const auto error = std::current_exception();
+      if (!IsNonFatalStorageOutcome(error, stopping_.load(std::memory_order_acquire))) {
+        fatal_error_ = error;
+        try {
+          std::rethrow_exception(error);
+        } catch (const std::exception &e) {
+          RecordFatal("client_read", &e);
+        } catch (...) {
+          RecordFatal("client_read", nullptr);
+        }
+      }
+      return MakeResponse(request.request_id_, ClientResponseStatus::UNAVAILABLE);
     }
   }
   return std::nullopt;

@@ -29,7 +29,7 @@ auto Binder::BindInsert(duckdb_libpgquery::PGInsertStmt *pg_stmt) -> std::unique
   auto table = BindBaseTableRef(pg_stmt->relation->relname, std::nullopt);
 
   if (StringUtil::StartsWith(table->table_, "__")) {
-    throw bustub::Exception(fmt::format("invalid table for insert: {}", table->table_));
+    throw bustub::Exception(ExceptionType::SQL_INPUT, fmt::format("invalid table for insert: {}", table->table_));
   }
 
   auto select_statement = BindSelect(reinterpret_cast<duckdb_libpgquery::PGSelectStmt *>(pg_stmt->selectStmt));

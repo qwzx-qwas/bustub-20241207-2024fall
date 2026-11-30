@@ -112,6 +112,6 @@ auto BooleanType::CastAs(const Value &val, const TypeId type_id) const -> Value 
     default:
       break;
   }
-  throw Exception("BOOLEAN is not coercable to " + Type::TypeIdToString(type_id));
+  throw Exception(ExceptionType::CONVERSION, "BOOLEAN is not coercable to " + Type::TypeIdToString(type_id));
 }
 }  // namespace bustub

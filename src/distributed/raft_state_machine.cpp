@@ -1172,7 +1172,7 @@ auto BusTubRaftStateMachine::AnalyzeSql(const std::string &sql, uint64_t client,
   try {
     plan = SqlCommandPreparer(&context).Analyze(sql, client, request, fingerprint);
   } catch (const Exception &e) {
-    if (e.GetType() == ExceptionType::OUT_OF_MEMORY) throw;
+    if (!IsSqlClientException(e)) throw;
     throw SqlRequestError(e.what());
   }
   plan.workspace_ = state_;
@@ -1194,16 +1194,8 @@ auto BusTubRaftStateMachine::PrepareSql(const SqlWritePlan &plan, uint64_t clien
   try {
     batch = SqlCommandPreparer(&context, command_bytes).Prepare(plan, client, request, fingerprint);
   } catch (const Exception &e) {
-    switch (e.GetType()) {
-      case ExceptionType::DIVIDE_BY_ZERO:
-      case ExceptionType::CONVERSION:
-      case ExceptionType::OUT_OF_RANGE:
-      case ExceptionType::MISMATCH_TYPE:
-      case ExceptionType::INCOMPATIBLE_TYPE:
-        throw SqlRequestError(e.what());
-      default:
-        throw;
-    }
+    if (!IsSqlClientException(e)) throw;
+    throw SqlRequestError(e.what());
   }
   state_->transaction_manager_->EndRead(transaction);
   return batch;
@@ -1231,6 +1223,47 @@ auto BusTubRaftStateMachine::ClassifyRequest(uint64_t client_id, uint64_t reques
   std::lock_guard lifecycle(lifecycle_mutex_);
   auto shared = visibility_.LockShared();
   return state_->sessions_->Classify(client_id, request_id, request_fingerprint, window);
+}
+
+auto BusTubRaftStateMachine::IndependentProposalPrefix(const std::vector<ReplicatedLogEntry> &entries) const -> size_t {
+  std::set<uint64_t> sessions;
+  std::set<std::pair<table_oid_t, std::vector<std::byte>>> keys;
+  bool catalog = false;
+  bool opening = false;
+  for (size_t n = 0; n < entries.size(); ++n) {
+    if (entries[n].type_ != EntryType::COMMAND_BATCH) return n == 0 ? 1 : n;
+    const auto batch = CommandBatchCodec::Decode(entries[n].payload_);
+    // Serialize all operations within a session, including ACK/CLOSE and new
+    // window admission (which consumes the shared session-count capacity).
+    const bool opens =
+        batch.format_version_ == 3 && batch.request_id_ == 1 && batch.session_action_ < SessionAction::ACK;
+    if (!sessions.insert(batch.client_id_).second || (opens && opening)) return n;
+    opening |= opens;
+    const bool ddl = std::any_of(batch.commands_.begin(), batch.commands_.end(), [](const auto &command) {
+      return std::holds_alternative<CreateTableCommand>(command) || std::holds_alternative<CreateIndexCommand>(command);
+    });
+    // DDL changes the global schema epoch and OID allocators, even across tables.
+    if (n != 0 && (catalog || ddl)) return n;
+    catalog |= ddl;
+    std::set<std::pair<table_oid_t, std::vector<std::byte>>> own_keys;
+    for (const auto &command : batch.commands_) {
+      bool conflict = false;
+      std::visit(
+          [&](const auto &value) {
+            using T = std::decay_t<decltype(value)>;
+            if constexpr (std::is_same_v<T, InsertRowCommand> || std::is_same_v<T, UpdateRowCommand> ||
+                          std::is_same_v<T, DeleteRowCommand>) {
+              auto key = std::make_pair(value.table_oid_, value.primary_key_.bytes_);
+              conflict = keys.count(key) != 0;
+              own_keys.insert(std::move(key));
+            }
+          },
+          command);
+      if (conflict) return n;
+    }
+    keys.insert(own_keys.begin(), own_keys.end());
+  }
+  return entries.size();
 }
 
 void BusTubRaftStateMachine::ValidateProposal(const TransactionCommandBatch &batch) const {
@@ -1273,48 +1306,55 @@ auto BusTubRaftStateMachine::ExecuteReadSql(const std::string &sql, uint64_t min
     throw std::runtime_error("read barrier is ahead of the published Raft state");
   }
 
-  Binder binder(*state_->catalog_);
-  binder.ParseAndSave(sql);
-  if (binder.statement_nodes_.size() != 1) {
-    throw std::runtime_error("V1 read request must contain exactly one statement");
-  }
-  auto statement = binder.BindStatement(binder.statement_nodes_.front());
-  if (statement->type_ != StatementType::SELECT_STATEMENT) {
-    throw std::runtime_error("read endpoint accepts only SELECT");
-  }
-  Planner planner(*state_->catalog_);
-  planner.PlanQuery(*statement);
-  Optimizer optimizer(*state_->catalog_, false);
-  const auto plan = optimizer.Optimize(planner.plan_);
+  try {
+    Binder binder(*state_->catalog_);
+    binder.ParseAndSave(sql);
+    if (binder.statement_nodes_.size() != 1) {
+      throw SqlRequestError("V1 read request must contain exactly one statement");
+    }
+    auto statement = binder.BindStatement(binder.statement_nodes_.front());
+    if (statement->type_ != StatementType::SELECT_STATEMENT) {
+      throw SqlRequestError("read endpoint accepts only SELECT");
+    }
+    Planner planner(*state_->catalog_);
+    planner.PlanQuery(*statement);
+    Optimizer optimizer(*state_->catalog_, false);
+    const auto plan = optimizer.Optimize(planner.plan_);
 
-  auto *transaction = state_->transaction_manager_->BeginReadAt(static_cast<timestamp_t>(read_timestamp));
-  ShortRead read{state_->transaction_manager_.get(), transaction};
-  {
-    ExecutorContext context(transaction, state_->catalog_.get(), state_->buffer_pool_manager_.get(),
-                            state_->transaction_manager_.get(), nullptr, false);
-    std::vector<Tuple> tuples;
-    if (!state_->execution_engine_->Execute(plan, &tuples, transaction, &context)) {
-      throw std::runtime_error("read query execution failed");
-    }
-    ClientQueryResultV1 result;
-    // Execution returns tuples shaped by the optimized root. Optimizer rules may replace a scan and its output
-    // layout, so decoding with the pre-optimization planner schema can interpret an inline offset as a varlen length.
-    const auto &schema = plan->OutputSchema();
-    result.columns_.reserve(schema.GetColumnCount());
-    for (const auto &column : schema.GetColumns()) {
-      result.columns_.push_back(column.GetName());
-    }
-    result.rows_.reserve(tuples.size());
-    for (const auto &tuple : tuples) {
-      std::vector<std::string> row;
-      row.reserve(schema.GetColumnCount());
-      for (uint32_t column = 0; column < schema.GetColumnCount(); column++) {
-        row.push_back(tuple.GetValue(&schema, column).ToString());
+    auto *transaction = state_->transaction_manager_->BeginReadAt(static_cast<timestamp_t>(read_timestamp));
+    ShortRead read{state_->transaction_manager_.get(), transaction};
+    {
+      ExecutorContext context(transaction, state_->catalog_.get(), state_->buffer_pool_manager_.get(),
+                              state_->transaction_manager_.get(), nullptr, false);
+      std::vector<Tuple> tuples;
+      if (!state_->execution_engine_->Execute(plan, &tuples, transaction, &context)) {
+        throw std::runtime_error("read query execution failed");
       }
-      result.rows_.push_back(std::move(row));
+      ClientQueryResultV1 result;
+      // Execution returns tuples shaped by the optimized root. Optimizer rules may replace a scan and its output
+      // layout, so decoding with the pre-optimization planner schema can interpret an inline offset as a varlen length.
+      const auto &schema = plan->OutputSchema();
+      result.columns_.reserve(schema.GetColumnCount());
+      for (const auto &column : schema.GetColumns()) {
+        result.columns_.push_back(column.GetName());
+      }
+      result.rows_.reserve(tuples.size());
+      for (const auto &tuple : tuples) {
+        std::vector<std::string> row;
+        row.reserve(schema.GetColumnCount());
+        for (uint32_t column = 0; column < schema.GetColumnCount(); column++) {
+          row.push_back(tuple.GetValue(&schema, column).ToString());
+        }
+        result.rows_.push_back(std::move(row));
+      }
+      state_->transaction_manager_->EndRead(transaction);
+      return {read_timestamp, ClientQueryResultCodec::Encode(result)};
     }
-    state_->transaction_manager_->EndRead(transaction);
-    return {read_timestamp, ClientQueryResultCodec::Encode(result)};
+  } catch (const Exception &e) {
+    // Optimize may scan TableHeap. Only explicitly typed SQL value errors are
+    // translated; storage errors, untyped engine failures and OOM propagate.
+    if (!IsSqlClientException(e)) throw;
+    throw SqlRequestError(e.what());
   }
 }
 

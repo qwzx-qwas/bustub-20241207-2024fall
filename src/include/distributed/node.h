@@ -170,7 +170,8 @@ class DistributedNode {
     std::string sql_;
     size_t bytes_{0}, command_limit_{0};
     ResourceCharge charge_;
-    uint64_t proposal_index_{0}, proposal_term_{0};
+    uint64_t proposal_index_{0}, proposal_term_{0}, attempt_id_{0};
+    size_t proposal_offset_{0};
     NodeWriteSample perf_{};
     std::atomic<uint64_t> perf_first_prepare_start_{0}, perf_first_prepare_end_{0};
     bool claimed_{false};
@@ -211,6 +212,7 @@ class DistributedNode {
   int client_listen_fd_{-1};
   TcpEndpoint bound_client_endpoint_;
   std::atomic<bool> running_{false};
+  std::atomic<bool> stopping_{false};
   std::thread tick_thread_;
   std::thread client_thread_;
   // Destroy executors before their completion wake-up targets, including when

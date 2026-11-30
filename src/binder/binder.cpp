@@ -46,7 +46,7 @@ void Binder::ParseAndSave(const std::string &query) {
   parser_.Parse(query);
   if (!parser_.success) {
     LOG_INFO("Query failed to parse!");
-    throw Exception(fmt::format("Query failed to parse: {}", parser_.error_message));
+    throw Exception(ExceptionType::SQL_INPUT, fmt::format("Query failed to parse: {}", parser_.error_message));
     return;
   }
 

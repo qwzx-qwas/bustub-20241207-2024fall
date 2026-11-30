@@ -25,6 +25,12 @@
 
 #include "common/byte_codec.h"
 #include "distributed/sql_request_error.h"
+#include "raft/object_storage.h"
+#include "storage/disk/object_io.h"
+#include "storage/disk/object_reference.h"
+#include "storage/disk/object_transaction.h"
+#include "storage/disk/storage_error_policy.h"
+
 namespace bustub {
 namespace {
 
@@ -530,6 +536,137 @@ TEST(BusTubStateMachineTest, ProposalChecksActualScalarAdapterCapacityAndIndexBu
       SqlRequestError);
   EXPECT_EQ(catalog->GetNextIndexOid(), next_index);
   EXPECT_EQ(catalog->GetIndex("bad_build", "historical"), nullptr);
+}
+
+TEST(StorageErrorPolicyTest, BusySpaceShutdownAndPermanentFailuresAreDistinct) {
+  const std::vector<std::exception_ptr> busy{
+      std::make_exception_ptr(MetadataCommitBusy("held")),
+      std::make_exception_ptr(MetadataViewConflict()),
+      std::make_exception_ptr(ObjectIOBusy()),
+      std::make_exception_ptr(ObjectOwnershipQuotaBusy("quota")),
+      std::make_exception_ptr(ObjectReferenceError(ObjectReferenceErrorCode::Busy, "held")),
+      std::make_exception_ptr(AllocationError(AllocationErrorCode::Busy, "held"))};
+  for (const auto &error : busy) {
+    EXPECT_TRUE(IsTransientStorageBusy(error));
+    EXPECT_TRUE(IsNonFatalStorageOutcome(error, false));
+    EXPECT_FALSE(IsTransientSpaceError(error));
+    EXPECT_FALSE(IsExpectedShutdownError(error, true));
+  }
+  for (const auto &error :
+       {std::make_exception_ptr(MetadataError(MetadataErrorCode::ResourceUnavailable, "space", true)),
+        std::make_exception_ptr(AllocationError(AllocationErrorCode::NoSpace, "space"))}) {
+    EXPECT_TRUE(IsTransientSpaceError(error));
+    EXPECT_FALSE(IsTransientStorageBusy(error));
+    EXPECT_FALSE(IsNonFatalStorageOutcome(error, true));
+  }
+  for (const auto &error : {std::make_exception_ptr(MetadataError(MetadataErrorCode::NotReady, "stopped")),
+                            std::make_exception_ptr(ObjectRetryCancelled()),
+                            std::make_exception_ptr(AllocationError(AllocationErrorCode::NotReady, "stopped")),
+                            std::make_exception_ptr(ObjectMappingError(ObjectMappingErrorCode::NotReady, "stopped")),
+                            std::make_exception_ptr(JournalError(JournalErrorCode::ExecutorStopped, "stopped"))}) {
+    EXPECT_FALSE(IsExpectedShutdownError(error, false));
+    EXPECT_FALSE(IsNonFatalStorageOutcome(error, false));
+    EXPECT_TRUE(IsExpectedShutdownError(error, true));
+    EXPECT_TRUE(IsNonFatalStorageOutcome(error, true));
+    EXPECT_FALSE(IsTransientStorageBusy(error));
+  }
+  for (const auto &error : {std::exception_ptr{}, std::make_exception_ptr(std::runtime_error("corrupt")),
+                            std::make_exception_ptr(MetadataError(MetadataErrorCode::ResourceUnavailable, "limit")),
+                            std::make_exception_ptr(MetadataError(MetadataErrorCode::Conflict, "version")),
+                            std::make_exception_ptr(MetadataError(MetadataErrorCode::Corrupt, "corrupt", true)),
+                            std::make_exception_ptr(ObjectReferenceError(ObjectReferenceErrorCode::Stale, "stale")),
+                            std::make_exception_ptr(AllocationError(AllocationErrorCode::ResourceUnavailable, "limit")),
+                            std::make_exception_ptr(AllocationError(AllocationErrorCode::NoSpace, "layout", true))}) {
+    EXPECT_FALSE(IsTransientStorageBusy(error));
+    EXPECT_FALSE(IsTransientSpaceError(error));
+    EXPECT_FALSE(IsExpectedShutdownError(error, true));
+    EXPECT_FALSE(IsNonFatalStorageOutcome(error, true));
+  }
+}
+
+TEST(BusTubStateMachineTest, ProposalRefusalsDoNotHideCorruption) {
+  FsmFixture f;
+  f.fsm_.Apply(Entry(1, 1, CreateAccounts(10, 1)));
+  auto row = BuildBatch(20, 1, "insert", 1,
+                        {InsertRowCommand{0, Key(1), TupleCodecV1::Encode(AccountTuple(1, "one"), AccountsSchema())}});
+  auto missing = row;
+  std::get<InsertRowCommand>(missing.commands_[0]).table_oid_ = 99;
+  EXPECT_THROW(f.fsm_.ValidateProposal(missing), SqlRequestError);
+  f.fsm_.Apply(Entry(2, 1, row));
+  row.client_id_ = 30;
+  EXPECT_THROW(f.fsm_.ValidateProposal(row), SqlRequestError);
+  auto stale =
+      BuildBatch(30, 1, "delete", 1,
+                 {DeleteRowCommand{0, Key(1), 999, TupleCodecV1::Encode(AccountTuple(1, "one"), AccountsSchema())}});
+  EXPECT_THROW(f.fsm_.ValidateProposal(stale), SqlRequestError);
+  auto invalid_index = BuildBatch(
+      30, 1, "index", 1,
+      {CreateIndexCommand{1, 0, "bad", {7}, IndexType::BPlusTreeIndex, IndexConstraintKind::NON_UNIQUE_SECONDARY}});
+  EXPECT_THROW(f.fsm_.ValidateProposal(invalid_index), SqlRequestError);
+  auto invalid_column = CreateAccounts(30, 1);
+  invalid_column.expected_start_schema_epoch_ = 1;
+  auto &definition = std::get<CreateTableCommand>(invalid_column.commands_[0]);
+  definition.table_oid_ = definition.primary_index_oid_ = 1;
+  definition.table_name_ = "invalid_column";
+  definition.columns_[0].type_ = TypeId::INVALID;
+  EXPECT_THROW(f.fsm_.ValidateProposal(invalid_column), SqlRequestError);
+  auto internal = [&](const TransactionCommandBatch &batch) {
+    try {
+      f.fsm_.ValidateProposal(batch);
+      FAIL() << "expected internal corruption";
+    } catch (const SqlRequestError &e) {
+      FAIL() << "corruption was classified as SQL: " << e.what();
+    } catch (const std::runtime_error &) {
+    }
+  };
+  auto primary = f.instance_.catalog_->GetIndex(0);
+  primary->constraint_kind_ = IndexConstraintKind::NON_UNIQUE_SECONDARY;
+  internal(row);
+  primary->constraint_kind_ = IndexConstraintKind::PRIMARY_KEY;
+  auto malformed = row;
+  auto &insert = std::get<InsertRowCommand>(malformed.commands_[0]);
+  insert.primary_key_ = Key(2);
+  insert.complete_tuple_ = {std::byte{0}};
+  internal(malformed);
+  EXPECT_EQ(f.fsm_.LastApplied(), 2);
+}
+
+TEST(BusTubStateMachineTest, MultipleLivePrimaryRowsRemainInternal) {
+  FsmFixture f;
+  f.fsm_.Apply(Entry(1, 1, CreateAccounts(10, 1)));
+  f.fsm_.Apply(
+      Entry(2, 1,
+            BuildBatch(10, 2, "insert", 1,
+                       {InsertRowCommand{0, Key(1), TupleCodecV1::Encode(AccountTuple(1, "one"), AccountsSchema())}})));
+  class DuplicateScan : public Index {
+   public:
+    DuplicateScan(std::unique_ptr<Index> inner, const Schema *schema)
+        : Index(std::make_unique<IndexMetadata>(inner->GetName(), inner->GetMetadata()->GetTableName(), schema,
+                                                inner->GetKeyAttrs(), true)),
+          inner_(std::move(inner)) {}
+    auto InsertEntry(const Tuple &key, RID rid, Transaction *txn) -> bool override {
+      return inner_->InsertEntry(key, rid, txn);
+    }
+    void DeleteEntry(const Tuple &key, RID rid, Transaction *txn) override { inner_->DeleteEntry(key, rid, txn); }
+    void ScanKey(const Tuple &key, std::vector<RID> *rids, Transaction *txn) override {
+      inner_->ScanKey(key, rids, txn);
+      if (!rids->empty()) rids->push_back(rids->front());
+    }
+
+   private:
+    std::unique_ptr<Index> inner_;
+  };
+  auto primary = f.instance_.catalog_->GetIndex(0);
+  primary->index_ =
+      std::make_unique<DuplicateScan>(std::move(primary->index_), &f.instance_.catalog_->GetTable(0)->schema_);
+  try {
+    f.fsm_.GetRow(0, Key(1));
+    FAIL() << "expected duplicate live rows";
+  } catch (const SqlRequestError &e) {
+    FAIL() << "corruption was classified as SQL: " << e.what();
+  } catch (const std::runtime_error &e) {
+    EXPECT_NE(std::string(e.what()).find("multiple live rows"), std::string::npos);
+  }
 }
 
 }  // namespace bustub

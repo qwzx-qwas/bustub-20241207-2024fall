@@ -353,4 +353,50 @@ TEST(BusTubRaftStateMachineTest, InstallRejectsSessionCommittedPastBundleBoundar
   storage->RemoveTree(source_root);
 }
 
+TEST(BusTubRaftStateMachineTest, ReadSqlClassifiesExplicitUserErrorsAndKeepsInternalErrors) {
+  auto storage = std::make_shared<PosixDurableStorage>();
+  const auto root = AdapterRoot("sql-errors");
+  storage->RemoveTree(root);
+  ScopedStorageRoot cleanup(storage, root);
+  auto directory = NodeDirectory::Open(root, storage);
+  auto machine = BusTubRaftStateMachine::Open(directory.get(), storage, 64);
+  for (const auto *sql :
+       {"SELECT 1 / 0;", "SELECT 1 + 'abc';", "SELECT 1 = 'abc';", "SELECT;", "SELECT CAST('abc' AS INT);",
+        "SELECT CAST('nope' AS BOOLEAN);", "SELECT 2147483647 + 1;", "SELECT 2147483647 * 2;",
+        "SELECT CAST('256' AS TINYINT);", "SELECT 1; SELECT 2;", "CREATE TABLE x(id int);", "SELEC 1;",
+        "SELECT * FROM absent;", "SELECT lower(1);", "SELECT l2_distance(ARRAY [1.0], ARRAY [1.0, 2.0]);"}) {
+    SCOPED_TRACE(sql);
+    EXPECT_THROW(machine->ExecuteReadSql(sql, 0), SqlRequestError);
+    EXPECT_NO_THROW(machine->ExecuteReadSql("SELECT 1;", 0));
+  }
+  EXPECT_FALSE(IsSqlClientException(Exception(ExceptionType::OUT_OF_MEMORY, "oom", false)));
+  EXPECT_FALSE(IsSqlClientException(Exception("engine bug", false)));
+  EXPECT_FALSE(IsSqlClientException(ExecutionException("engine failure")));
+  try {
+    machine->ExecuteReadSql("SELECT 1;", 1);
+    FAIL() << "barrier corruption was accepted";
+  } catch (const SqlRequestError &) {
+    FAIL() << "barrier corruption was rejected as SQL";
+  } catch (const std::runtime_error &) {
+  }
+}
+
+TEST(BusTubRaftStateMachineTest, CastHelpersTagInvalidUserValuesExplicitly) {
+  const auto invalid = ValueFactory::GetVarcharValue("abc");
+  for (const auto type : {TypeId::BOOLEAN, TypeId::INTEGER, TypeId::BIGINT, TypeId::DECIMAL}) {
+    try {
+      invalid.CastAs(type);
+      FAIL() << "invalid cast was accepted";
+    } catch (const Exception &e) {
+      EXPECT_EQ(e.GetType(), ExceptionType::CONVERSION);
+    }
+  }
+  try {
+    ValueFactory::CastAsInteger(invalid);
+    FAIL() << "invalid factory cast was accepted";
+  } catch (const Exception &e) {
+    EXPECT_EQ(e.GetType(), ExceptionType::CONVERSION);
+  }
+}
+
 }  // namespace bustub

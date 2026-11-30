@@ -167,7 +167,7 @@ class ValueFactory {
           } catch (std::out_of_range &e) {
             throw Exception(ExceptionType::OUT_OF_RANGE, "Numeric value out of range.");
           } catch (std::invalid_argument &e) {
-            throw Exception("Invalid input syntax for bigint: \'" + str + "\'");
+            throw Exception(ExceptionType::CONVERSION, "Invalid input syntax for bigint: \'" + str + "\'");
           }
           if (bigint > BUSTUB_INT64_MAX || bigint < BUSTUB_INT64_MIN) {
             throw Exception(ExceptionType::OUT_OF_RANGE, "Numeric value out of range.");
@@ -178,7 +178,8 @@ class ValueFactory {
           break;
       }
     }
-    throw Exception(Type::GetInstance(value.GetTypeId())->ToString(value) + " is not coercable to BIGINT.");
+    throw Exception(ExceptionType::CONVERSION,
+                    Type::GetInstance(value.GetTypeId())->ToString(value) + " is not coercable to BIGINT.");
   }
 
   static inline auto CastAsInteger(const Value &value) -> Value {
@@ -215,7 +216,7 @@ class ValueFactory {
           } catch (std::out_of_range &e) {
             throw Exception(ExceptionType::OUT_OF_RANGE, "Numeric value out of range.");
           } catch (std::invalid_argument &e) {
-            throw Exception("Invalid input syntax for integer: \'" + str + "\'");
+            throw Exception(ExceptionType::CONVERSION, "Invalid input syntax for integer: \'" + str + "\'");
           }
 
           if (integer > BUSTUB_INT32_MAX || integer < BUSTUB_INT32_MIN) {
@@ -227,7 +228,8 @@ class ValueFactory {
           break;
       }
     }
-    throw Exception(Type::GetInstance(value.GetTypeId())->ToString(value) + " is not coercable to INTEGER.");
+    throw Exception(ExceptionType::CONVERSION,
+                    Type::GetInstance(value.GetTypeId())->ToString(value) + " is not coercable to INTEGER.");
   }
 
   static inline auto CastAsSmallInt(const Value &value) -> Value {
@@ -269,7 +271,7 @@ class ValueFactory {
           } catch (std::out_of_range &e) {
             throw Exception(ExceptionType::OUT_OF_RANGE, "Numeric value out of range.");
           } catch (std::invalid_argument &e) {
-            throw Exception("Invalid input syntax for smallint: \'" + str + "\'");
+            throw Exception(ExceptionType::CONVERSION, "Invalid input syntax for smallint: \'" + str + "\'");
           }
           if (smallint < BUSTUB_INT16_MIN) {
             throw Exception(ExceptionType::OUT_OF_RANGE, "Numeric value out of range.");
@@ -280,7 +282,8 @@ class ValueFactory {
           break;
       }
     }
-    throw Exception(Type::GetInstance(value.GetTypeId())->ToString(value) + " is not coercable to SMALLINT.");
+    throw Exception(ExceptionType::CONVERSION,
+                    Type::GetInstance(value.GetTypeId())->ToString(value) + " is not coercable to SMALLINT.");
   }
 
   static inline auto CastAsTinyInt(const Value &value) -> Value {
@@ -327,7 +330,7 @@ class ValueFactory {
           } catch (std::out_of_range &e) {
             throw Exception(ExceptionType::OUT_OF_RANGE, "Numeric value out of range.");
           } catch (std::invalid_argument &e) {
-            throw Exception("Invalid input syntax for tinyint: \'" + str + "\'");
+            throw Exception(ExceptionType::CONVERSION, "Invalid input syntax for tinyint: \'" + str + "\'");
           }
           if (tinyint < BUSTUB_INT8_MIN) {
             throw Exception(ExceptionType::OUT_OF_RANGE, "Numeric value out of range.");
@@ -338,7 +341,8 @@ class ValueFactory {
           break;
       }
     }
-    throw Exception(Type::GetInstance(value.GetTypeId())->ToString(value) + " is not coercable to TINYINT.");
+    throw Exception(ExceptionType::CONVERSION,
+                    Type::GetInstance(value.GetTypeId())->ToString(value) + " is not coercable to TINYINT.");
   }
 
   static inline auto CastAsDecimal(const Value &value) -> Value {
@@ -365,7 +369,7 @@ class ValueFactory {
           } catch (std::out_of_range &e) {
             throw Exception(ExceptionType::OUT_OF_RANGE, "Numeric value out of range.");
           } catch (std::invalid_argument &e) {
-            throw Exception("Invalid input syntax for decimal: \'" + str + "\'");
+            throw Exception(ExceptionType::CONVERSION, "Invalid input syntax for decimal: \'" + str + "\'");
           }
           if (res > BUSTUB_DECIMAL_MAX || res < BUSTUB_DECIMAL_MIN) {
             throw Exception(ExceptionType::OUT_OF_RANGE, "Numeric value out of range.");
@@ -376,7 +380,8 @@ class ValueFactory {
           break;
       }
     }
-    throw Exception(Type::GetInstance(value.GetTypeId())->ToString(value) + " is not coercable to DECIMAL.");
+    throw Exception(ExceptionType::CONVERSION,
+                    Type::GetInstance(value.GetTypeId())->ToString(value) + " is not coercable to DECIMAL.");
   }
 
   static inline auto CastAsVarchar(const Value &value) -> Value {
@@ -397,7 +402,8 @@ class ValueFactory {
           break;
       }
     }
-    throw Exception(Type::GetInstance(value.GetTypeId())->ToString(value) + " is not coercable to VARCHAR.");
+    throw Exception(ExceptionType::CONVERSION,
+                    Type::GetInstance(value.GetTypeId())->ToString(value) + " is not coercable to VARCHAR.");
   }
 
   static inline auto CastAsTimestamp(const Value &value) -> Value {
@@ -414,11 +420,11 @@ class ValueFactory {
             str = str.substr(0, 19) + ".000000" + str.substr(19, 3);
           }
           if (str.length() != 29) {
-            throw Exception("Timestamp format error.");
+            throw Exception(ExceptionType::CONVERSION, "Timestamp format error.");
           }
           if (str[10] != ' ' || str[4] != '-' || str[7] != '-' || str[13] != ':' || str[16] != ':' || str[19] != '.' ||
               (str[26] != '+' && str[26] != '-')) {
-            throw Exception("Timestamp format error.");
+            throw Exception(ExceptionType::CONVERSION, "Timestamp format error.");
           }
           bool is_digit[29] = {true,  true, true, true,  false, true, true,  false, true, true,
                                false, true, true, false, true,  true, false, true,  true, false,
@@ -426,7 +432,7 @@ class ValueFactory {
           for (int i = 0; i < 29; i++) {
             if (is_digit[i]) {
               if (str[i] < '0' || str[i] > '9') {
-                throw Exception("Timestamp format error.");
+                throw Exception(ExceptionType::CONVERSION, "Timestamp format error.");
               }
             }
           }
@@ -441,7 +447,7 @@ class ValueFactory {
           uint64_t res = 0;
           if (sscanf(str.c_str(), "%4u-%2u-%2u %2u:%2u:%2u.%6u%3d", &year, &month, &day, &hour, &min, &sec, &micro,
                      &tz) != 8) {
-            throw Exception("Timestamp format error.");
+            throw Exception(ExceptionType::CONVERSION, "Timestamp format error.");
           }
           if (year > 9999 || month > 12 || day > 31 || hour > 23 || min > 59 || sec > 59 || micro > 999999 ||
               day == 0 || month == 0) {
@@ -458,7 +464,7 @@ class ValueFactory {
           }
           uint32_t timezone = tz + 12;
           if (tz > 26) {
-            throw Exception("Timestamp format error.");
+            throw Exception(ExceptionType::CONVERSION, "Timestamp format error.");
           }
           res += month;
           res *= 32;
@@ -477,7 +483,8 @@ class ValueFactory {
           break;
       }
     }
-    throw Exception(Type::GetInstance(value.GetTypeId())->ToString(value) + " is not coercable to TIMESTAMP.");
+    throw Exception(ExceptionType::CONVERSION,
+                    Type::GetInstance(value.GetTypeId())->ToString(value) + " is not coercable to TIMESTAMP.");
   }
 
   static inline auto CastAsBoolean(const Value &value) -> Value {
@@ -497,13 +504,14 @@ class ValueFactory {
           if (str == "false" || str == "0" || str == "f") {
             return ValueFactory::GetBooleanValue(false);
           }
-          throw Exception("Boolean value format error.");
+          throw Exception(ExceptionType::CONVERSION, "Boolean value format error.");
         }
         default:
           break;
       }
     }
-    throw Exception(Type::GetInstance(value.GetTypeId())->ToString(value) + " is not coercable to BOOLEAN.");
+    throw Exception(ExceptionType::CONVERSION,
+                    Type::GetInstance(value.GetTypeId())->ToString(value) + " is not coercable to BOOLEAN.");
   }
 };
 

@@ -77,7 +77,7 @@ auto BigintType::Add(const Value &left, const Value &right) const -> Value {
 
   BIGINT_MODIFY_FUNC(AddValue, +);
 
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto BigintType::Subtract(const Value &left, const Value &right) const -> Value {
@@ -89,7 +89,7 @@ auto BigintType::Subtract(const Value &left, const Value &right) const -> Value 
 
   BIGINT_MODIFY_FUNC(SubtractValue, -);
 
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto BigintType::Multiply(const Value &left, const Value &right) const -> Value {
@@ -101,7 +101,7 @@ auto BigintType::Multiply(const Value &left, const Value &right) const -> Value 
 
   BIGINT_MODIFY_FUNC(MultiplyValue, *);
 
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto BigintType::Divide(const Value &left, const Value &right) const -> Value {
@@ -116,7 +116,7 @@ auto BigintType::Divide(const Value &left, const Value &right) const -> Value {
   }
 
   BIGINT_MODIFY_FUNC(DivideValue, /);
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto BigintType::Modulo(const Value &left, const Value &right) const -> Value {
@@ -148,7 +148,7 @@ auto BigintType::Modulo(const Value &left, const Value &right) const -> Value {
     default:
       break;
   }
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto BigintType::Sqrt(const Value &val) const -> Value {
@@ -175,7 +175,7 @@ auto BigintType::OperateNull(const Value &left __attribute__((unused)), const Va
     default:
       break;
   }
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto BigintType::CompareEquals(const Value &left, const Value &right) const -> CmpBool {
@@ -188,7 +188,7 @@ auto BigintType::CompareEquals(const Value &left, const Value &right) const -> C
 
   BIGINT_COMPARE_FUNC(==);  // NOLINT
 
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto BigintType::CompareNotEquals(const Value &left, const Value &right) const -> CmpBool {
@@ -200,7 +200,7 @@ auto BigintType::CompareNotEquals(const Value &left, const Value &right) const -
 
   BIGINT_COMPARE_FUNC(!=);  // NOLINT
 
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto BigintType::CompareLessThan(const Value &left, const Value &right) const -> CmpBool {
@@ -212,7 +212,7 @@ auto BigintType::CompareLessThan(const Value &left, const Value &right) const ->
 
   BIGINT_COMPARE_FUNC(<);  // NOLINT
 
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto BigintType::CompareLessThanEquals(const Value &left, const Value &right) const -> CmpBool {
@@ -224,7 +224,7 @@ auto BigintType::CompareLessThanEquals(const Value &left, const Value &right) co
 
   BIGINT_COMPARE_FUNC(<=);  // NOLINT
 
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto BigintType::CompareGreaterThan(const Value &left, const Value &right) const -> CmpBool {
@@ -236,7 +236,7 @@ auto BigintType::CompareGreaterThan(const Value &left, const Value &right) const
 
   BIGINT_COMPARE_FUNC(>);  // NOLINT
 
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto BigintType::CompareGreaterThanEquals(const Value &left, const Value &right) const -> CmpBool {
@@ -247,7 +247,7 @@ auto BigintType::CompareGreaterThanEquals(const Value &left, const Value &right)
   }
 
   BIGINT_COMPARE_FUNC(>=);  // NOLINT
-  throw Exception("type error");
+  throw Exception(ExceptionType::MISMATCH_TYPE, "type error");
 }
 
 auto BigintType::ToString(const Value &val) const -> std::string {
@@ -325,6 +325,6 @@ auto BigintType::CastAs(const Value &val, const TypeId type_id) const -> Value {
     default:
       break;
   }
-  throw Exception("bigint is not coercable to " + Type::TypeIdToString(type_id));
+  throw Exception(ExceptionType::CONVERSION, "bigint is not coercable to " + Type::TypeIdToString(type_id));
 }
 }  // namespace bustub

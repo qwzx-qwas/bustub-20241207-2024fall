@@ -40,7 +40,8 @@ class VectorDistanceExpression : public AbstractExpression {
   auto Compute(const std::vector<double> &left, const std::vector<double> &right) const -> double {
     // Compute the selected distance using the fixed V1 vector semantics.
     if (left.size() != right.size()) {
-      throw Exception(fmt::format("vector size mismatch: {} and {}", left.size(), right.size()));
+      throw Exception(ExceptionType::MISMATCH_TYPE,
+                      fmt::format("vector size mismatch: {} and {}", left.size(), right.size()));
     }
     const double dot =
         std::transform_reduce(left.begin(), left.end(), right.begin(), 0.0, std::plus<>(), std::multiplies<>());
