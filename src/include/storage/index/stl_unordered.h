@@ -105,6 +105,10 @@ class STLUnorderedIndex : public Index {
   }
 
   void ScanKey(const Tuple &key, std::vector<RID> *result, Transaction *transaction) override {
+    if (key.GetLength() > KT::Capacity()) {
+      result->clear();
+      return;
+    }
     KT index_key;
     index_key.SetFromKey(key);
     std::scoped_lock<std::mutex> lck(lock_);

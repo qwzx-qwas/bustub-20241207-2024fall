@@ -25,6 +25,7 @@
 #include "catalog/catalog_snapshot.h"
 #include "common/enums/statement_type.h"
 #include "common/util/string_util.h"
+#include "distributed/row_validation.h"
 #include "execution/executor_factory.h"
 #include "execution/plans/delete_plan.h"
 #include "execution/plans/filter_plan.h"
@@ -39,6 +40,23 @@
 namespace bustub {
 namespace {
 
+// Only wrap private planning/value work. Storage and executor failures must retain their classification.
+template <typename F>
+auto SqlValueErrors(F &&evaluate) -> decltype(evaluate()) {
+  try {
+    return evaluate();
+  } catch (const Exception &error) {
+    if (error.GetType() == ExceptionType::OUT_OF_MEMORY || error.GetType() == ExceptionType::EXECUTION) {
+      throw;
+    }
+    throw SqlRequestError(error.what());
+  } catch (const std::invalid_argument &error) {
+    throw SqlRequestError(error.what());
+  } catch (const std::out_of_range &error) {
+    throw SqlRequestError(error.what());
+  }
+}
+
 auto EvaluatePrivateValuesPlan(const AbstractPlanNodeRef &plan) -> std::vector<Tuple> {
   if (plan->GetType() == PlanType::Values) {
     const auto values = std::dynamic_pointer_cast<const ValuesPlanNode>(plan);
@@ -51,6 +69,7 @@ auto EvaluatePrivateValuesPlan(const AbstractPlanNodeRef &plan) -> std::vector<T
       for (const auto &expression : row) {
         evaluated.push_back(expression->Evaluate(nullptr, empty));
       }
+      ValidateNoNullVectors(evaluated, values->OutputSchema());
       tuples.emplace_back(std::move(evaluated), &values->OutputSchema());
     }
     return tuples;
@@ -67,6 +86,7 @@ auto EvaluatePrivateValuesPlan(const AbstractPlanNodeRef &plan) -> std::vector<T
       for (const auto &expression : projection->GetExpressions()) {
         values.push_back(expression->Evaluate(&child_tuple, child->OutputSchema()));
       }
+      ValidateNoNullVectors(values, projection->OutputSchema());
       tuples.emplace_back(std::move(values), &projection->OutputSchema());
     }
     return tuples;
@@ -203,6 +223,8 @@ auto PrepareCreateIndex(const IndexStatement &statement, Catalog *catalog, uint6
   ValidateRequestedIndex({command.index_oid_, command.table_oid_, command.index_name_, command.key_columns_,
                           command.index_type_, command.constraint_kind_},
                          table->schema_);
+  ValidateIndexBuildRows(*table, {command.index_oid_, command.table_oid_, command.index_name_, command.key_columns_,
+                                  command.index_type_, command.constraint_kind_});
   return CommandBuilder::Build(client_id, request_id, request_fingerprint, schema_epoch, {std::move(command)});
 }
 
@@ -220,8 +242,10 @@ auto PrepareInsert(const AbstractPlanNodeRef &plan, const std::vector<Tuple> &va
   const auto insert = std::dynamic_pointer_cast<const InsertPlanNode>(plan);
   const auto table = catalog->GetTable(insert->GetTableOid());
   const auto primary = PrimaryIndex(*catalog, table);
+  const auto indexes = catalog->GetTableIndexes(table->name_);
   std::vector<ReplicatedCommand> commands;
   for (const auto &tuple : values) {
+    ValidateRowForWrite(tuple, table->schema_, indexes);
     const auto key =
         PrimaryKeyCodecV1::Encode(tuple.GetValue(&table->schema_, table->replicated_primary_key_->column_oid_));
     RejectExistingKey(table, primary, key);
@@ -284,18 +308,23 @@ auto PrepareUpdate(const AbstractPlanNodeRef &plan, Catalog *catalog, ExecutorCo
   const auto table = catalog->GetTable(update->GetTableOid());
   static_cast<void>(PrimaryIndex(*catalog, table));
   const auto filter = MutationFilter(update->GetChildPlan());
+  const auto indexes = catalog->GetTableIndexes(table->name_);
   std::vector<ReplicatedCommand> commands;
   auto candidates = MutationCandidates(filter, context);
   Tuple tuple;
   RID rid;
   while (candidates.executor_->Next(&tuple, &rid)) {
     const auto meta = table->table_->GetTupleMeta(rid);
-    std::vector<Value> values;
-    values.reserve(update->target_expressions_.size());
-    for (const auto &expression : update->target_expressions_) {
-      values.push_back(expression->Evaluate(&tuple, filter->OutputSchema()));
-    }
-    Tuple replacement(std::move(values), &table->schema_);
+    const auto replacement = SqlValueErrors([&] {
+      std::vector<Value> values;
+      values.reserve(update->target_expressions_.size());
+      for (const auto &expression : update->target_expressions_) {
+        values.push_back(expression->Evaluate(&tuple, filter->OutputSchema()));
+      }
+      ValidateNoNullVectors(values, table->schema_);
+      return Tuple(std::move(values), &table->schema_);
+    });
+    ValidateRowForWrite(replacement, table->schema_, indexes);
     const auto key =
         PrimaryKeyCodecV1::Encode(tuple.GetValue(&table->schema_, table->replicated_primary_key_->column_oid_));
     const auto replacement_key = replacement.GetValue(&table->schema_, table->replicated_primary_key_->column_oid_);
@@ -367,11 +396,11 @@ auto SqlCommandPreparer::Analyze(const std::string &sql, uint64_t client_id, uin
     return result;
   }
   Planner planner(*catalog_);
-  planner.PlanQuery(*statement);
+  SqlValueErrors([&] { planner.PlanQuery(*statement); });
   result.plan_ = planner.plan_;
   if (auto insert = dynamic_cast<const InsertPlanNode *>(result.plan_.get())) {
     result.table_ = insert->GetTableOid();
-    result.insert_values_ = EvaluatePrivateValuesPlan(insert->GetChildPlan());
+    result.insert_values_ = SqlValueErrors([&] { return EvaluatePrivateValuesPlan(insert->GetChildPlan()); });
   } else if (auto update = dynamic_cast<const UpdatePlanNode *>(result.plan_.get())) {
     result.table_ = update->GetTableOid();
   } else if (auto deletion = dynamic_cast<const DeletePlanNode *>(result.plan_.get())) {

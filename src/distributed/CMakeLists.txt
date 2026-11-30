@@ -8,6 +8,7 @@ add_library(
   node.cpp
   raft_state_machine.cpp
   request_fingerprint.cpp
+  row_validation.cpp
   single_node_sql_runtime.cpp
   sql_command_preparer.cpp
   session_table.cpp)

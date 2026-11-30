@@ -19,6 +19,11 @@
 
 namespace bustub {
 
+inline constexpr uint32_t MAX_SCALAR_INDEX_KEY_BYTES = 128;
+
+/** Smallest supported scalar adapter that holds a maximum-length physical key tuple. */
+auto ScalarIndexKeyCapacityV1(const Schema &key_schema) -> size_t;
+
 struct CatalogSnapshotTable {
   table_oid_t table_oid_;
   std::string table_name_;

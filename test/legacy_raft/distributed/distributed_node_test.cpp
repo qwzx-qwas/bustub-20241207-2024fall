@@ -1062,4 +1062,86 @@ TEST(DistributedNodeTest, ConcurrentLinearReadsAndWritesDoNotStrandContexts) {
             (std::vector<std::vector<std::string>>{{"7", "6"}}));
 }
 
+TEST(DistributedNodeTest, WindowRejectsOversizeRowsDuringPrepareWithoutDirtyMutations) {
+  ThreeNodeInProcessCluster cluster;
+  const auto leader = cluster.AwaitLeader();
+  const auto write = [&](uint64_t request, const std::string &sql) {
+    return cluster.Send(leader, ClientWriteRequestV1{12345, request, sql, true});
+  };
+  ASSERT_EQ(write(1, "CREATE TABLE wide(id int PRIMARY KEY, tag int, a varchar(5000), b varchar(5000));").status_,
+            ClientResponseStatus::COMMITTED);
+  ASSERT_EQ(write(2, "CREATE INDEX tags ON wide(tag);").status_, ClientResponseStatus::COMMITTED);
+  // 26 physical header/fixed bytes plus 4038 payload bytes = 4064.
+  const std::string a(2000, 'a');
+  const std::string b(2038, 'b');
+  ASSERT_EQ(write(3, "INSERT INTO wide VALUES (1, 7, '" + a + "', '" + b + "');").status_,
+            ClientResponseStatus::COMMITTED);
+  const auto insert_sql = "INSERT INTO wide VALUES (2, 8, '" + a + "', '" + b + "x');";
+  const auto insert = write(4, insert_sql);
+  EXPECT_EQ(insert.status_, ClientResponseStatus::DURABLE_REJECTED);
+  EXPECT_EQ(write(4, insert_sql).payload_, insert.payload_);
+  EXPECT_EQ(write(5, "UPDATE wide SET tag=9, b='" + b + "x' WHERE id=1;").status_,
+            ClientResponseStatus::DURABLE_REJECTED);
+  const auto read = cluster.Send(leader, ClientReadRequestV1{9000, ClientReadConsistency::LINEARIZABLE,
+                                                             "SELECT id, tag, b FROM wide WHERE tag=7;"});
+  ASSERT_EQ(read.status_, ClientResponseStatus::OK);
+  EXPECT_EQ(ClientQueryResultCodec::Decode(read.payload_).rows_,
+            (std::vector<std::vector<std::string>>{{"1", "7", b}}));
+  const auto missing = cluster.Send(leader, ClientReadRequestV1{9001, ClientReadConsistency::LINEARIZABLE,
+                                                                "SELECT id FROM wide WHERE tag=8 OR tag=9;"});
+  ASSERT_EQ(missing.status_, ClientResponseStatus::OK);
+  EXPECT_TRUE(ClientQueryResultCodec::Decode(missing.payload_).rows_.empty());
+  EXPECT_EQ(write(6, "UPDATE wide SET b='" + std::string(2038, 'c') + "' WHERE id=1;").status_,
+            ClientResponseStatus::COMMITTED);
+}
+
+TEST(DistributedNodeTest, VarcharEqualityMissesAndNumericRangesKeepTheirSemantics) {
+  ThreeNodeInProcessCluster cluster;
+  const auto leader = cluster.AwaitLeader();
+  uint64_t request = 0;
+  uint64_t read_request = 0;
+  const auto write = [&](const std::string &sql) {
+    ++request;
+    return cluster.Send(leader, ClientWriteRequestV1{12346, request, sql, true, request - 1});
+  };
+  const auto read = [&](const std::string &sql) {
+    return cluster.Send(leader, ClientReadRequestV1{++read_request, ClientReadConsistency::LINEARIZABLE, sql});
+  };
+  for (const auto length : {8, 60, 119}) {
+    SCOPED_TRACE(length);
+    const auto table = "keys" + std::to_string(length);
+    const std::string key(length, 'k');
+    ASSERT_EQ(
+        write("CREATE TABLE " + table + "(id varchar(" + std::to_string(length) + ") PRIMARY KEY, n int);").status_,
+        ClientResponseStatus::COMMITTED);
+    ASSERT_EQ(write("INSERT INTO " + table + " VALUES ('" + key + "', 7);").status_, ClientResponseStatus::COMMITTED);
+    auto found = read("SELECT n FROM " + table + " WHERE id='" + key + "';");
+    ASSERT_EQ(found.status_, ClientResponseStatus::OK);
+    EXPECT_EQ(ClientQueryResultCodec::Decode(found.payload_).rows_, (std::vector<std::vector<std::string>>{{"7"}}));
+    const auto predicate = " WHERE id='" + std::string(5000, 'z') + "';";
+    auto missing = read("SELECT n FROM " + table + predicate);
+    ASSERT_EQ(missing.status_, ClientResponseStatus::OK);
+    EXPECT_TRUE(ClientQueryResultCodec::Decode(missing.payload_).rows_.empty());
+    const auto deletion = write("DELETE FROM " + table + predicate);
+    const auto update = write("UPDATE " + table + " SET n=99" + predicate);
+    EXPECT_EQ(deletion.status_, ClientResponseStatus::COMMITTED);
+    EXPECT_EQ(update.status_, ClientResponseStatus::COMMITTED);
+    // Oversized range bounds still select real rows; they must not use equality interception.
+    const auto range = read("SELECT n FROM " + table + " WHERE id < '" + std::string(5000, 'z') + "';");
+    ASSERT_EQ(range.status_, ClientResponseStatus::OK);
+    EXPECT_EQ(ClientQueryResultCodec::Decode(range.payload_).rows_, (std::vector<std::vector<std::string>>{{"7"}}));
+  }
+  EXPECT_EQ(write("CREATE TABLE too_wide(id varchar(120) PRIMARY KEY);").status_,
+            ClientResponseStatus::DURABLE_REJECTED);
+  for (const auto &type : {std::string("int"), std::string("bigint")}) {
+    const auto table = "range_" + type;
+    ASSERT_EQ(write("CREATE TABLE " + table + "(id " + type + " PRIMARY KEY);").status_,
+              ClientResponseStatus::COMMITTED);
+    ASSERT_EQ(write("INSERT INTO " + table + " VALUES (1), (2), (3);").status_, ClientResponseStatus::COMMITTED);
+    const auto range = read("SELECT id FROM " + table + " WHERE id >= 2 AND id < 3;");
+    ASSERT_EQ(range.status_, ClientResponseStatus::OK);
+    EXPECT_EQ(ClientQueryResultCodec::Decode(range.payload_).rows_, (std::vector<std::vector<std::string>>{{"2"}}));
+  }
+}
+
 }  // namespace bustub

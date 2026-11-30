@@ -17,6 +17,7 @@
 #include <unordered_set>
 
 #include "common/byte_codec.h"
+#include "distributed/sql_request_error.h"
 #include "type/value_factory.h"
 
 namespace bustub {
@@ -377,6 +378,9 @@ auto TupleCodecV1::Encode(const Tuple &tuple, const Schema &schema) -> std::vect
     writer.PutU32(static_cast<uint32_t>(type));
     writer.PutU8(value.IsNull() ? 1 : 0);
     if (value.IsNull()) {
+      if (type == TypeId::VECTOR) {
+        throw SqlRequestError("NULL VECTOR value is not supported");
+      }
       continue;
     }
     switch (type) {
@@ -450,7 +454,36 @@ auto TupleCodecV1::Decode(const std::vector<std::byte> &bytes, const Schema &sch
       throw std::runtime_error("encoded tuple column mismatch");
     }
     if (null_marker == 1) {
-      values.emplace_back(type);
+      switch (type) {
+        case TypeId::BOOLEAN:
+          values.emplace_back(type, BUSTUB_BOOLEAN_NULL);
+          break;
+        case TypeId::TINYINT:
+          values.emplace_back(type, BUSTUB_INT8_NULL);
+          break;
+        case TypeId::SMALLINT:
+          values.emplace_back(type, BUSTUB_INT16_NULL);
+          break;
+        case TypeId::INTEGER:
+          values.emplace_back(type, BUSTUB_INT32_NULL);
+          break;
+        case TypeId::BIGINT:
+          values.emplace_back(type, BUSTUB_INT64_NULL);
+          break;
+        case TypeId::DECIMAL:
+          values.emplace_back(type, BUSTUB_DECIMAL_NULL);
+          break;
+        case TypeId::TIMESTAMP:
+          values.emplace_back(type, BUSTUB_TIMESTAMP_NULL);
+          break;
+        case TypeId::VARCHAR:
+          values.emplace_back(type, nullptr, 0, false);
+          break;
+        case TypeId::VECTOR:
+          throw SqlRequestError("NULL VECTOR value is not supported");
+        default:
+          throw std::runtime_error("unsupported encoded NULL type");
+      }
       continue;
     }
     switch (type) {
@@ -507,7 +540,7 @@ auto TupleCodecV1::Decode(const std::vector<std::byte> &bytes, const Schema &sch
         const auto size = reader.ReadU32();
         // The declared VARCHAR length bounds the payload, not Value's trailing NUL.
         if (size > reader.Remaining() || size > schema.GetColumn(column).GetStorageSize()) {
-          throw std::runtime_error("encoded VARCHAR exceeds its schema");
+          throw SqlRequestError("encoded VARCHAR exceeds its schema");
         }
         const auto raw = reader.ReadBytes(size);
         values.emplace_back(TypeId::VARCHAR, std::string(reinterpret_cast<const char *>(raw.data()), raw.size()));

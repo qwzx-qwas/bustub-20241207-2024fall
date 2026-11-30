@@ -23,6 +23,8 @@
 #include "gtest/gtest.h"
 #include "type/value_factory.h"
 
+#include "common/byte_codec.h"
+#include "distributed/sql_request_error.h"
 namespace bustub {
 namespace {
 
@@ -399,6 +401,135 @@ TEST(BusTubStateMachineTest, ReaderBlocksUntilDataIndexSessionAndWatermarkPublis
   EXPECT_EQ(WriteResponseCodec::Decode(*observed_response), (WriteResponseV1{1, WriteStatus::COMMITTED, 4, 2, 4}));
   EXPECT_EQ(observed_published, 4);
   EXPECT_EQ(fixture.fsm_.LastApplied(), 4);
+}
+
+TEST(BusTubStateMachineTest, PhysicalCapacityAndOldRowPreconditionOrder) {
+  FsmFixture fixture;
+  auto &fsm = fixture.fsm_;
+  const auto create =
+      BuildBatch(201, 1, "create", 0,
+                 {CreateTableCommand{0,
+                                     0,
+                                     "wide",
+                                     {{"id", TypeId::INTEGER, 4, false}, {"s", TypeId::VARCHAR, 5000, true}},
+                                     {0, TypeId::INTEGER, 1}}});
+  fsm.Apply(Entry(1, 1, create));
+  const auto table = fixture.instance_.catalog_->GetTable(0);
+  const auto body = [&](int id, size_t payload) {
+    const Tuple tuple({ValueFactory::GetIntegerValue(id), ValueFactory::GetVarcharValue(std::string(payload, 'x'))},
+                      &table->schema_);
+    EXPECT_EQ(tuple.GetLength(), payload + 13);
+    return TupleCodecV1::Encode(tuple, table->schema_);
+  };
+  const auto insert = BuildBatch(201, 2, "insert", 1, {InsertRowCommand{0, Key(1), body(1, 4051)}});
+  EXPECT_NO_THROW(fsm.ValidateProposal(insert));
+  fsm.Apply(Entry(2, 1, insert));
+  const auto rejected_insert = BuildBatch(201, 3, "oversize insert", 1, {InsertRowCommand{0, Key(2), body(2, 4052)}});
+  EXPECT_THROW(fsm.ValidateProposal(rejected_insert), SqlRequestError);
+  auto update = BuildBatch(201, 3, "update", 1, {UpdateRowCommand{0, Key(1), 2, body(1, 4051), body(1, 4052)}});
+  EXPECT_THROW(fsm.ValidateProposal(update), SqlRequestError);
+  auto &command = std::get<UpdateRowCommand>(update.commands_[0]);
+  const auto expect_precondition = [&] {
+    try {
+      fsm.ValidateProposal(update);
+      FAIL() << "precondition mismatch accepted";
+    } catch (const std::runtime_error &error) {
+      EXPECT_STREQ(error.what(), "proposal mutation old-row precondition mismatch");
+    }
+  };
+  command.primary_key_ = Key(9);
+  expect_precondition();
+  command.primary_key_ = Key(1);
+  command.expected_old_commit_ts_ = 1;
+  expect_precondition();
+  command.expected_old_commit_ts_ = 2;
+  command.expected_old_tuple_ = body(1, 1);
+  expect_precondition();
+  command.expected_old_tuple_ = body(1, 4051);
+  auto iter = table->table_->MakeIterator();
+  table->table_->UpdateTupleMeta({-1, false}, iter.GetRID());
+  expect_precondition();
+  table->table_->UpdateTupleMeta({2, false}, iter.GetRID());
+  command.complete_new_tuple_ = body(1, 4051);
+  EXPECT_NO_THROW(fsm.ValidateProposal(update));
+  EXPECT_EQ(fsm.LastApplied(), 2);
+  EXPECT_FALSE(fsm.GetRow(0, Key(2)).has_value());
+  EXPECT_EQ(fsm.GetRow(0, Key(1))->second.GetLength(), 4064);
+}
+
+TEST(BusTubStateMachineTest, NullVectorProposalRejectedBeforeApply) {
+  FsmFixture fixture;
+  auto &fsm = fixture.fsm_;
+  fsm.Apply(Entry(1, 1,
+                  BuildBatch(202, 1, "create", 0,
+                             {CreateTableCommand{0,
+                                                 0,
+                                                 "vectors",
+                                                 {{"id", TypeId::INTEGER, 4, false}, {"v", TypeId::VECTOR, 16, true}},
+                                                 {0, TypeId::INTEGER, 1}}})));
+  ByteWriter writer;
+  writer.PutU32(TupleCodecV1::FORMAT_VERSION);
+  writer.PutU32(2);
+  writer.PutU32(static_cast<uint32_t>(TypeId::INTEGER));
+  writer.PutU8(0);
+  writer.PutU32(1);
+  writer.PutU32(static_cast<uint32_t>(TypeId::VECTOR));
+  writer.PutU8(1);
+  const auto bad = writer.Take();
+  EXPECT_THROW(fsm.ValidateProposal(BuildBatch(202, 2, "insert null", 1, {InsertRowCommand{0, Key(1), bad}})),
+               SqlRequestError);
+  const auto table = fixture.instance_.catalog_->GetTable(0);
+  const Tuple tuple({ValueFactory::GetIntegerValue(1), ValueFactory::GetVectorValue({1, 2})}, &table->schema_);
+  const auto good = TupleCodecV1::Encode(tuple, table->schema_);
+  fsm.Apply(Entry(2, 1, BuildBatch(202, 2, "insert", 1, {InsertRowCommand{0, Key(1), good}})));
+  EXPECT_THROW(fsm.ValidateProposal(BuildBatch(202, 3, "update null", 1, {UpdateRowCommand{0, Key(1), 2, good, bad}})),
+               SqlRequestError);
+  EXPECT_EQ(fsm.LastApplied(), 2);
+  EXPECT_FALSE(fsm.IsStopped());
+}
+
+TEST(BusTubStateMachineTest, ProposalChecksActualScalarAdapterCapacityAndIndexBuildRows) {
+  FsmFixture fixture;
+  fixture.fsm_.Apply(Entry(1, 1, CreateAccounts(203, 1)));
+  auto *catalog = fixture.instance_.catalog_.get();
+  const auto table = catalog->GetTable(0);
+  const auto schema = AccountsSchema();
+  const auto key_schema = Schema::CopySchema(&schema, {1});
+  // A legacy undersized adapter must be checked using IndexInfo's actual capacity.
+  const auto index = catalog->CreateIndex<GenericKey<16>, RID, GenericComparator<16>>(
+      nullptr, "small", table->name_, schema, key_schema, {1}, 16, HashFunction<GenericKey<16>>{}, false);
+  ASSERT_NE(index, nullptr);
+  const auto good = TupleCodecV1::Encode(AccountTuple(1, "short"), schema);
+  fixture.fsm_.Apply(Entry(2, 1, BuildBatch(203, 2, "insert", 1, {InsertRowCommand{0, Key(1), good}})));
+  EXPECT_THROW(fixture.fsm_.ValidateProposal(BuildBatch(
+                   203, 3, "insert wide key", 1,
+                   {InsertRowCommand{0, Key(2), TupleCodecV1::Encode(AccountTuple(2, "12345678"), schema)}})),
+               SqlRequestError);
+  EXPECT_THROW(fixture.fsm_.ValidateProposal(BuildBatch(
+                   203, 3, "update wide key", 1,
+                   {UpdateRowCommand{0, Key(1), 2, good, TupleCodecV1::Encode(AccountTuple(1, "12345678"), schema)}})),
+               SqlRequestError);
+  std::vector<RID> hits;
+  index->index_->ScanKey(Tuple({ValueFactory::GetVarcharValue("short")}, &key_schema), &hits, nullptr);
+  EXPECT_EQ(hits.size(), 1);
+  EXPECT_EQ(fixture.fsm_.LastApplied(), 2);
+
+  const Schema historical_schema({Column("id", TypeId::INTEGER), Column("s", TypeId::VARCHAR, 8)});
+  const auto historical_table = catalog->CreateTableWithOid(nullptr, "historical", historical_schema, 1,
+                                                            ReplicatedPrimaryKeyDefinition{0, TypeId::INTEGER, 1});
+  ASSERT_NE(historical_table, nullptr);
+  const Tuple historical({ValueFactory::GetIntegerValue(1), ValueFactory::GetVarcharValue(std::string(24, 'x'))},
+                         &historical_schema);
+  ASSERT_TRUE(historical_table->table_->InsertTuple({2, false}, historical).has_value());
+  const auto next_index = catalog->GetNextIndexOid();
+  EXPECT_THROW(
+      fixture.fsm_.ValidateProposal(BuildBatch(
+          203, 3, "index", 1,
+          {CreateIndexCommand{
+              next_index, 1, "bad_build", {1}, IndexType::BPlusTreeIndex, IndexConstraintKind::NON_UNIQUE_SECONDARY}})),
+      SqlRequestError);
+  EXPECT_EQ(catalog->GetNextIndexOid(), next_index);
+  EXPECT_EQ(catalog->GetIndex("bad_build", "historical"), nullptr);
 }
 
 }  // namespace bustub

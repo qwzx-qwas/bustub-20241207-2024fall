@@ -115,6 +115,10 @@ void BPLUSTREE_INDEX_TYPE::DeleteObsoleteEntries(const std::vector<std::pair<Tup
 
 INDEX_TEMPLATE_ARGUMENTS
 void BPLUSTREE_INDEX_TYPE::ScanKey(const Tuple &key, std::vector<RID> *result, Transaction *transaction) {
+  if (key.GetLength() > KeyType::Capacity()) {
+    result->clear();
+    return;
+  }
   // construct scan index key
   KeyType index_key;
   index_key.SetFromKey(key);
@@ -172,5 +176,6 @@ template class BPlusTreeIndex<GenericKey<8>, RID, GenericComparator<8>>;
 template class BPlusTreeIndex<GenericKey<16>, RID, GenericComparator<16>>;
 template class BPlusTreeIndex<GenericKey<32>, RID, GenericComparator<32>>;
 template class BPlusTreeIndex<GenericKey<64>, RID, GenericComparator<64>>;
+template class BPlusTreeIndex<GenericKey<128>, RID, GenericComparator<128>>;
 
 }  // namespace bustub

@@ -64,7 +64,9 @@ void IndexScanExecutor::LoadPointLookupRids() {
   values.push_back(plan_->pred_keys_[current_key_idx_]->Evaluate(nullptr, plan_->OutputSchema()));
   Tuple key_tuple(values, index_info_->index_->GetKeySchema());
   point_lookup_rids_.clear();
-  index_info_->index_->ScanKey(key_tuple, &point_lookup_rids_, exec_ctx_->GetTransaction());
+  if (key_tuple.GetLength() <= index_info_->key_size_) {
+    index_info_->index_->ScanKey(key_tuple, &point_lookup_rids_, exec_ctx_->GetTransaction());
+  }
   point_lookup_rid_idx_ = 0;
   prefetched_end_ = 0;
 }

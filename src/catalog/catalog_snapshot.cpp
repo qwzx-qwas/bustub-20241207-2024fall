@@ -155,8 +155,9 @@ auto DecodeSchema(ByteReader *reader) -> Schema {
 auto MaxKeyBytes(const Schema &key_schema) -> size_t {
   size_t result = key_schema.GetInlinedStorageSize();
   for (const auto &column : key_schema.GetColumns()) {
-    if (!column.IsInlined()) {
-      result += column.GetStorageSize();
+    if (column.GetType() == TypeId::VARCHAR) {
+      // Inline offset is already counted; varlen storage includes length and trailing NUL.
+      result += sizeof(uint32_t) + static_cast<size_t>(column.GetStorageSize()) + 1;
     }
   }
   return result;
@@ -191,7 +192,7 @@ auto RestoreIndex(const CatalogSnapshotIndex &record, Catalog *catalog, Transact
                                     record.key_attrs_, false, {}, record.index_oid_);
   }
 
-  const auto key_bytes = MaxKeyBytes(key_schema);
+  const auto key_bytes = ScalarIndexKeyCapacityV1(key_schema);
   if (key_bytes <= 8) {
     return RestoreScalarIndex<8>(record, catalog, txn, table, key_schema);
   }
@@ -204,10 +205,20 @@ auto RestoreIndex(const CatalogSnapshotIndex &record, Catalog *catalog, Transact
   if (key_bytes <= 64) {
     return RestoreScalarIndex<64>(record, catalog, txn, table, key_schema);
   }
-  throw std::runtime_error("catalog index key exceeds the V1 maximum size");
+  return RestoreScalarIndex<MAX_SCALAR_INDEX_KEY_BYTES>(record, catalog, txn, table, key_schema);
 }
 
 }  // namespace
+
+auto ScalarIndexKeyCapacityV1(const Schema &key_schema) -> size_t {
+  const auto bytes = MaxKeyBytes(key_schema);
+  for (const size_t capacity : {8U, 16U, 32U, 64U, MAX_SCALAR_INDEX_KEY_BYTES}) {
+    if (bytes <= capacity) {
+      return capacity;
+    }
+  }
+  throw std::runtime_error("replicated V1 scalar index key exceeds the 128-byte adapter limit");
+}
 
 auto CreateDerivedIndexFromDefinition(const CatalogSnapshotIndex &record, Catalog *catalog, Transaction *txn)
     -> std::shared_ptr<IndexInfo> {
@@ -245,9 +256,10 @@ void ValidateReplicatedIndexV1(const CatalogSnapshotIndex &index, const Schema &
     }
     return;
   }
-  if (contains_vector || MaxKeyBytes(Schema::CopySchema(&table_schema, index.key_attrs_)) > 64) {
-    throw std::runtime_error("replicated V1 scalar index key exceeds the 64-byte adapter limit");
+  if (contains_vector) {
+    throw std::runtime_error("replicated V1 scalar index cannot contain VECTOR columns");
   }
+  static_cast<void>(ScalarIndexKeyCapacityV1(Schema::CopySchema(&table_schema, index.key_attrs_)));
   if (index.constraint_kind_ == IndexConstraintKind::PRIMARY_KEY && index.index_type_ != IndexType::BPlusTreeIndex) {
     throw std::runtime_error("replicated V1 primary index must use B+Tree semantics");
   }

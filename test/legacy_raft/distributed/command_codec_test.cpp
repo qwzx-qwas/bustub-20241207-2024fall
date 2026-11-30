@@ -22,6 +22,9 @@
 #include "recovery/log_codec.h"
 #include "type/value_factory.h"
 
+#include <cstring>
+#include <new>
+#include "distributed/sql_request_error.h"
 namespace bustub {
 namespace {
 
@@ -326,6 +329,61 @@ TEST(CommandBatchCodecTest, ExplicitOidDdlAndTupleCodec) {
   unsupported_primary.columns_[0].type_ = TypeId::DECIMAL;
   unsupported_primary.primary_key_.type_ = TypeId::DECIMAL;
   EXPECT_THROW(CommandBuilder::Build(3, 3, fingerprint, 11, {unsupported_primary}), std::runtime_error);
+}
+
+TEST(TupleCodecV1Test, EveryScalarNullHasInitializedSentinelAndCanonicalRoundTrip) {
+  EXPECT_EQ(Value(TypeId::BOOLEAN).GetAs<int8_t>(), BUSTUB_BOOLEAN_NULL);
+  EXPECT_EQ(Value(TypeId::TINYINT).GetAs<int8_t>(), BUSTUB_INT8_NULL);
+  EXPECT_EQ(Value(TypeId::SMALLINT).GetAs<int16_t>(), BUSTUB_INT16_NULL);
+  EXPECT_EQ(Value(TypeId::INTEGER).GetAs<int32_t>(), BUSTUB_INT32_NULL);
+  EXPECT_EQ(Value(TypeId::BIGINT).GetAs<int64_t>(), BUSTUB_INT64_NULL);
+  EXPECT_EQ(Value(TypeId::DECIMAL).GetAs<double>(), BUSTUB_DECIMAL_NULL);
+  EXPECT_EQ(Value(TypeId::TIMESTAMP).GetAs<uint64_t>(), BUSTUB_TIMESTAMP_NULL);
+  EXPECT_EQ(Value(TypeId::VARCHAR).GetAs<char *>(), nullptr);
+  EXPECT_EQ(Value(TypeId::VECTOR).GetAs<char *>(), nullptr);
+  EXPECT_EQ(Value(TypeId::INVALID).GetAs<int64_t>(), 0);
+  std::vector<Column> columns;
+  std::vector<Value> values;
+  for (const auto type : {TypeId::BOOLEAN, TypeId::TINYINT, TypeId::SMALLINT, TypeId::INTEGER, TypeId::BIGINT,
+                          TypeId::DECIMAL, TypeId::TIMESTAMP, TypeId::VARCHAR}) {
+    if (type == TypeId::VARCHAR) {
+      columns.emplace_back("s", type, 16);
+    } else {
+      columns.emplace_back(std::to_string(type), type);
+    }
+    // Poison the entire object first: this must not depend on a clean stack or allocator.
+    alignas(Value) unsigned char storage[sizeof(Value)];
+    std::memset(storage, 0xa5, sizeof(storage));
+    auto *value = new (storage) Value(type);
+    ASSERT_TRUE(value->IsNull());
+    values.push_back(*value);
+    value->~Value();
+  }
+  const Schema schema(columns);
+  const Tuple tuple(values, &schema);
+  const auto bytes = TupleCodecV1::Encode(tuple, schema);
+  const auto decoded = TupleCodecV1::Decode(bytes, schema);
+  EXPECT_EQ(decoded.GetLength(), tuple.GetLength());
+  EXPECT_TRUE(IsTupleContentEqual(decoded, tuple));
+  EXPECT_EQ(TupleCodecV1::Encode(decoded, schema), bytes);
+  for (uint32_t col = 0; col < schema.GetColumnCount(); ++col) {
+    EXPECT_TRUE(decoded.GetValue(&schema, col).IsNull()) << col;
+  }
+}
+
+TEST(TupleCodecV1Test, NullVectorRejectedAtEncodeDecodeAndTupleConstruction) {
+  const Schema schema({Column("v", TypeId::VECTOR, 16)});
+  EXPECT_THROW(Tuple({Value(TypeId::VECTOR)}, &schema), Exception);
+  // A raw storage tuple bypasses construction, as a corrupt/recovered page could.
+  const uint32_t raw[] = {4, BUSTUB_VALUE_NULL};
+  const Tuple tuple(RID{}, reinterpret_cast<const char *>(raw), sizeof(raw));
+  EXPECT_THROW(TupleCodecV1::Encode(tuple, schema), SqlRequestError);
+  ByteWriter writer;
+  writer.PutU32(TupleCodecV1::FORMAT_VERSION);
+  writer.PutU32(1);
+  writer.PutU32(static_cast<uint32_t>(TypeId::VECTOR));
+  writer.PutU8(1);
+  EXPECT_THROW(TupleCodecV1::Decode(writer.Take(), schema), SqlRequestError);
 }
 
 }  // namespace bustub

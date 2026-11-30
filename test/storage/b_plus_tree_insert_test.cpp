@@ -12,6 +12,8 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
+#include <string>
 #include <type_traits>
 #include <utility>
 
@@ -20,6 +22,7 @@
 #include "storage/disk/disk_manager_memory.h"
 #include "storage/index/b_plus_tree.h"
 #include "test_util.h"  // NOLINT
+#include "type/value_factory.h"
 
 namespace bustub {
 
@@ -157,4 +160,26 @@ TEST(BPlusTreeTests, InsertTest2) {
   }
   delete bpm;
 }
+
+TEST(BPlusTreeTests, GenericKeyRejectsOversizedPhysicalTuple) {
+  const Schema schema({Column("key", TypeId::VARCHAR, 120)});
+  GenericKey<128> key;
+  const Tuple fits({ValueFactory::GetVarcharValue(std::string(119, 'x'))}, &schema);
+  const Tuple exceeds({ValueFactory::GetVarcharValue(std::string(120, 'x'))}, &schema);
+  ASSERT_EQ(fits.GetLength(), 128);
+  ASSERT_EQ(exceeds.GetLength(), 129);
+  EXPECT_NO_THROW(key.SetFromKey(fits));
+  const auto original = key;
+  try {
+    key.SetFromKey(exceeds);
+    FAIL() << "oversized key accepted";
+  } catch (const Exception &error) {
+    EXPECT_EQ(error.GetType(), ExceptionType::OUT_OF_RANGE);
+    EXPECT_STREQ(error.what(), "index key exceeds GenericKey capacity");
+  }
+  EXPECT_EQ(std::memcmp(key.data_, original.data_, sizeof(key.data_)), 0);
+  GenericKey<8> small;
+  EXPECT_THROW(small.SetFromKey(fits), Exception);
+}
+
 }  // namespace bustub

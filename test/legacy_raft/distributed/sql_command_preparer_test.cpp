@@ -16,6 +16,7 @@
 #include "recovery/single_node_runtime.h"
 #include "type/value_factory.h"
 
+#include "distributed/sql_request_error.h"
 namespace bustub {
 namespace {
 
@@ -213,6 +214,90 @@ TEST(SqlCommandPreparerTest, BigIntPrimaryKeyIsPreparedAppliedAndRecovered) {
   ASSERT_TRUE(runtime->GetRow(0, key).has_value());
   EXPECT_EQ(runtime->CatalogForRead()->GetTable(0)->replicated_primary_key_->type_, TypeId::BIGINT);
   check_rows();
+  runtime.reset();
+  storage->RemoveTree(root);
+}
+
+TEST(SqlCommandPreparerTest, PhysicalRowBoundaryAndPartialUpdateArePrivate) {
+  auto storage = std::make_shared<PosixDurableStorage>();
+  const auto root = SqlRuntimeDirectory();
+  storage->RemoveTree(root);
+  auto runtime = SingleNodeCommandRuntime::Open(root, storage);
+  runtime->CommitSql("CREATE TABLE wide(id int PRIMARY KEY, a varchar(5000), b varchar(5000));", 101, 1);
+  // int + two offsets + two lengths + two NULs = 22 physical bytes.
+  const std::string a(2000, 'a');
+  const std::string b(2042, 'b');
+  runtime->CommitSql("INSERT INTO wide VALUES (1, '" + a + "', '" + b + "');", 101, 2);
+  auto before = runtime->GetRow(0, Key(1));
+  ASSERT_TRUE(before.has_value());
+  ASSERT_EQ(before->second.GetLength(), 4064);
+  EXPECT_THROW(runtime->CommitSql("INSERT INTO wide VALUES (2, '" + a + "', '" + b + "x');", 101, 3), SqlRequestError);
+  EXPECT_THROW(runtime->CommitSql("UPDATE wide SET b='" + b + "x' WHERE id=1;", 101, 3), SqlRequestError);
+  EXPECT_EQ(runtime->LastLogIndex(), 2);
+  EXPECT_FALSE(runtime->GetRow(0, Key(2)).has_value());
+  ASSERT_TRUE(runtime->GetRow(0, Key(1)).has_value());
+  EXPECT_TRUE(IsTupleContentEqual(before->second, runtime->GetRow(0, Key(1))->second));
+  EXPECT_EQ(runtime->GetRow(0, Key(1))->first.ts_, before->first.ts_);
+  runtime->CommitSql("UPDATE wide SET b='" + std::string(2042, 'c') + "' WHERE id=1;", 101, 3);
+  EXPECT_EQ(runtime->GetRow(0, Key(1))->second.GetLength(), 4064);
+  runtime.reset();
+  storage->RemoveTree(root);
+}
+
+TEST(SqlCommandPreparerTest, UpdateCoercionErrorsAndNullVectorsAreSqlRequestErrors) {
+  auto storage = std::make_shared<PosixDurableStorage>();
+  const auto root = SqlRuntimeDirectory();
+  storage->RemoveTree(root);
+  auto runtime = SingleNodeCommandRuntime::Open(root, storage);
+  runtime->CommitSql("CREATE TABLE typed(id int PRIMARY KEY, n bigint, v vector(2));", 102, 1);
+  runtime->CommitSql("INSERT INTO typed VALUES (1, 7, ARRAY [1.0, 2.0]);", 102, 2);
+  EXPECT_THROW(runtime->CommitSql("INSERT INTO typed VALUES (2, 7, NULL);", 102, 3), SqlRequestError);
+  EXPECT_THROW(runtime->CommitSql("UPDATE typed SET v=NULL WHERE id=1;", 102, 3), SqlRequestError);
+  EXPECT_THROW(runtime->CommitSql("UPDATE typed SET n='invalid' WHERE id=1;", 102, 3), SqlRequestError);
+  EXPECT_THROW(runtime->CommitSql("UPDATE typed SET n='99999999999999999999999999' WHERE id=1;", 102, 3),
+               SqlRequestError);
+  EXPECT_THROW(runtime->CommitSql("UPDATE typed SET n=v WHERE id=1;", 102, 3), SqlRequestError);
+  EXPECT_THROW(runtime->CommitSql("UPDATE typed SET n=1/0 WHERE id=1;", 102, 3), SqlRequestError);
+  EXPECT_EQ(runtime->LastLogIndex(), 2);
+  EXPECT_EQ(runtime->GetRow(0, Key(1))->first.ts_, 2);
+  runtime->CommitSql("UPDATE typed SET n=9 WHERE id=1;", 102, 3);
+  const auto table = runtime->CatalogForRead()->GetTable(0);
+  EXPECT_EQ(runtime->GetRow(0, Key(1))->second.GetValue(&table->schema_, 1).GetAs<int64_t>(), 9);
+  runtime.reset();
+  storage->RemoveTree(root);
+}
+
+TEST(SqlCommandPreparerTest, WriteKeysAreValidatedBeforeLookupAndIndexBuild) {
+  auto storage = std::make_shared<PosixDurableStorage>();
+  const auto root = SqlRuntimeDirectory();
+  storage->RemoveTree(root);
+  auto runtime = SingleNodeCommandRuntime::Open(root, storage);
+  runtime->CommitSql("CREATE TABLE keys(id varchar(119) PRIMARY KEY, s varchar(8));", 103, 1);
+  runtime->CommitSql("CREATE INDEX secondary ON keys(s);", 103, 2);
+  EXPECT_THROW(runtime->CommitSql("INSERT INTO keys VALUES ('" + std::string(120, 'k') + "', 's');", 103, 3),
+               SqlRequestError);
+  // VARCHAR(8) selects 32 bytes; a 24-byte payload occupies 33 physical bytes.
+  EXPECT_THROW(runtime->CommitSql("INSERT INTO keys VALUES ('ok', '" + std::string(24, 's') + "');", 103, 3),
+               SqlRequestError);
+  runtime->CommitSql("INSERT INTO keys VALUES ('ok', 's');", 103, 3);
+  EXPECT_FALSE(
+      runtime->GetRow(0, PrimaryKeyCodecV1::Encode(ValueFactory::GetVarcharValue(std::string(5000, 'k')))).has_value());
+  EXPECT_THROW(runtime->CommitSql("UPDATE keys SET s='" + std::string(24, 's') + "' WHERE id='ok';", 103, 4),
+               SqlRequestError);
+  EXPECT_EQ(runtime->LastLogIndex(), 3);
+  auto index = runtime->CatalogForRead()->GetIndex("secondary", "keys");
+  std::vector<RID> hits;
+  index->index_->ScanKey(Tuple({ValueFactory::GetVarcharValue("s")}, &index->key_schema_), &hits, nullptr);
+  EXPECT_EQ(hits.size(), 1);
+  // Historical rows can exceed a newly proposed adapter, even for an admissible declaration.
+  runtime->CommitSql("CREATE TABLE build_keys(id int PRIMARY KEY, s varchar(8));", 103, 4);
+  auto table = runtime->CatalogForRead()->GetTable("build_keys");
+  const Tuple historical({ValueFactory::GetIntegerValue(1), ValueFactory::GetVarcharValue(std::string(24, 's'))},
+                         &table->schema_);
+  ASSERT_TRUE(table->table_->InsertTuple({4, false}, historical).has_value());
+  EXPECT_THROW(runtime->CommitSql("CREATE INDEX too_large ON build_keys(s);", 103, 5), SqlRequestError);
+  EXPECT_EQ(runtime->CatalogForRead()->GetIndex("too_large", "build_keys"), nullptr);
+  EXPECT_EQ(runtime->LastLogIndex(), 4);
   runtime.reset();
   storage->RemoveTree(root);
 }

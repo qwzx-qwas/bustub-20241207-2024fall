@@ -20,6 +20,7 @@
 #include "storage/index/extendible_hash_table_index.h"
 #include "type/value_factory.h"
 
+#include "storage/index/linear_probe_hash_table_index.h"
 namespace bustub {
 namespace {
 
@@ -282,6 +283,110 @@ TEST(CatalogSnapshotTest, ReplicatedAdmissionRequiresExactlyOneMatchingPrimaryIn
   oversized.indexes_.push_back(
       {1, 0, "too_wide", {1}, IndexType::BPlusTreeIndex, IndexConstraintKind::NON_UNIQUE_SECONDARY});
   EXPECT_THROW(ValidateReplicatedCatalogV1(oversized), std::runtime_error);
+}
+
+TEST(CatalogSnapshotTest, PhysicalVarcharKeyCapacityAnd128ByteRestore) {
+  DiskManagerUnlimitedMemory disk;
+  BufferPoolManager bpm(64, &disk);
+  Catalog source(&bpm, nullptr, nullptr);
+  for (const uint32_t length : {8U, 60U, 119U}) {
+    const std::string name = "keys" + std::to_string(length);
+    const Schema schema({Column("id", TypeId::VARCHAR, length)});
+    const auto oid = source.GetNextTableOid();
+    const auto table =
+        source.CreateTableWithOid(nullptr, name, schema, oid, ReplicatedPrimaryKeyDefinition{0, TypeId::VARCHAR, 1});
+    // Enough 128-byte keys to exercise leaf and internal pages and their iterators.
+    for (int i = 0; i < 80; ++i) {
+      const auto prefix = std::to_string(100 + i);
+      const Tuple tuple({ValueFactory::GetVarcharValue(prefix + std::string(length - prefix.size(), 'x'))}, &schema);
+      EXPECT_EQ(tuple.GetLength(), length + 9);
+      ASSERT_TRUE(table->table_->InsertTuple({1, false}, tuple).has_value());
+    }
+    const auto index = CreateDerivedIndexFromDefinition(
+        {source.GetNextIndexOid(), oid, name + "_pk", {0}, IndexType::BPlusTreeIndex, IndexConstraintKind::PRIMARY_KEY},
+        &source, nullptr);
+    ASSERT_NE(index, nullptr);
+    ASSERT_TRUE(source.CommitExplicitIndexOid(index->index_oid_));
+    EXPECT_EQ(index->key_size_, length == 8 ? 32 : 128);
+    const Tuple key({ValueFactory::GetVarcharValue("100" + std::string(length - 3, 'x'))}, &schema);
+    std::vector<RID> hits;
+    index->index_->ScanKey(key, &hits, nullptr);
+    ASSERT_EQ(hits.size(), 1);
+  }
+  const auto snapshot =
+      CatalogSnapshotCodec::Decode(CatalogSnapshotCodec::Encode(CatalogSnapshotCodec::Capture(source)));
+  Catalog restored(&bpm, nullptr, nullptr);
+  CatalogSnapshotCodec::Restore(snapshot, &restored, &bpm, nullptr);
+  for (const auto &record : snapshot.indexes_) {
+    const auto index = restored.GetIndex(record.index_oid_);
+    ASSERT_NE(index, nullptr);
+    const auto length = index->key_schema_.GetColumn(0).GetStorageSize();
+    EXPECT_EQ(index->key_size_, length == 8 ? 32 : 128);
+    std::vector<RID> hits;
+    index->index_->ScanKey(
+        Tuple({ValueFactory::GetVarcharValue("179" + std::string(length - 3, 'x'))}, &index->key_schema_), &hits,
+        nullptr);
+    EXPECT_EQ(hits.size(), 1);
+  }
+  const CatalogSnapshotIndex single{0, 0, "pk", {0}, IndexType::BPlusTreeIndex, IndexConstraintKind::PRIMARY_KEY};
+  EXPECT_THROW(ValidateReplicatedIndexV1(single, Schema({Column("id", TypeId::VARCHAR, 120)})), std::runtime_error);
+  const CatalogSnapshotIndex composite{
+      0, 0, "ab", {0, 1}, IndexType::BPlusTreeIndex, IndexConstraintKind::NON_UNIQUE_SECONDARY};
+  const Schema fits({Column("a", TypeId::VARCHAR, 55), Column("b", TypeId::VARCHAR, 55)});
+  const Schema exceeds({Column("a", TypeId::VARCHAR, 55), Column("b", TypeId::VARCHAR, 56)});
+  EXPECT_EQ(
+      Tuple({ValueFactory::GetVarcharValue(std::string(55, 'a')), ValueFactory::GetVarcharValue(std::string(55, 'b'))},
+            &fits)
+          .GetLength(),
+      128);
+  EXPECT_NO_THROW(ValidateReplicatedIndexV1(composite, fits));
+  EXPECT_EQ(ScalarIndexKeyCapacityV1(fits), 128);
+  EXPECT_THROW(ValidateReplicatedIndexV1(composite, exceeds), std::runtime_error);
+  EXPECT_EQ(ScalarIndexKeyCapacityV1(Schema({Column("i", TypeId::INTEGER)})), 8);
+  EXPECT_EQ(ScalarIndexKeyCapacityV1(Schema({Column("s", TypeId::VARCHAR, 7)})), 16);
+  EXPECT_EQ(ScalarIndexKeyCapacityV1(Schema({Column("s", TypeId::VARCHAR, 55)})), 64);
+}
+
+TEST(CatalogSnapshotTest, OversizedEqualityKeysReturnEmpty) {
+  DiskManagerUnlimitedMemory disk;
+  BufferPoolManager bpm(64, &disk);
+  Catalog catalog(&bpm, nullptr, nullptr);
+  const Schema schema({Column("id", TypeId::INTEGER), Column("key", TypeId::VARCHAR, 60)});
+  const auto table =
+      catalog.CreateTableWithOid(nullptr, "keys", schema, 0, ReplicatedPrimaryKeyDefinition{0, TypeId::INTEGER, 1});
+  ASSERT_NE(table, nullptr);
+  const Tuple row({ValueFactory::GetIntegerValue(1), ValueFactory::GetVarcharValue(std::string(60, 'x'))}, &schema);
+  ASSERT_TRUE(table->table_->InsertTuple({1, false}, row).has_value());
+  for (const auto type : {IndexType::BPlusTreeIndex, IndexType::HashTableIndex, IndexType::STLOrderedIndex,
+                          IndexType::STLUnorderedIndex}) {
+    const auto index = CreateDerivedIndexFromDefinition({catalog.GetNextIndexOid(),
+                                                         0,
+                                                         "key" + std::to_string(static_cast<int>(type)),
+                                                         {1},
+                                                         type,
+                                                         IndexConstraintKind::NON_UNIQUE_SECONDARY},
+                                                        &catalog, nullptr);
+    ASSERT_NE(index, nullptr);
+    ASSERT_TRUE(catalog.CommitExplicitIndexOid(index->index_oid_));
+    ASSERT_EQ(index->key_size_, 128);
+    std::vector<RID> hits;
+    index->index_->ScanKey(Tuple({ValueFactory::GetVarcharValue(std::string(60, 'x'))}, &index->key_schema_), &hits,
+                           nullptr);
+    ASSERT_EQ(hits.size(), 1);
+    EXPECT_NO_THROW(index->index_->ScanKey(
+        Tuple({ValueFactory::GetVarcharValue(std::string(5000, 'x'))}, &index->key_schema_), &hits, nullptr));
+    EXPECT_TRUE(hits.empty());
+  }
+  const Schema key_schema({Column("key", TypeId::VARCHAR, 8)});
+  const Tuple huge({ValueFactory::GetVarcharValue(std::string(5000, 'x'))}, &key_schema);
+  const auto metadata = [&] {
+    return std::make_unique<IndexMetadata>("legacy", "keys", &key_schema, std::vector<uint32_t>{0}, true);
+  };
+  LinearProbeHashTableIndex<GenericKey<8>, RID, GenericComparator<8>> linear(metadata(), &bpm, 16,
+                                                                           HashFunction<GenericKey<8>>{});
+  std::vector<RID> hits{RID{0, 0}};
+  EXPECT_NO_THROW(linear.ScanKey(huge, &hits, nullptr));
+  EXPECT_TRUE(hits.empty());
 }
 
 }  // namespace bustub

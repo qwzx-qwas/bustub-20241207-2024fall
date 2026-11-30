@@ -84,6 +84,14 @@ auto Planner::PlanUpdate(const UpdateStatement &statement) -> AbstractPlanNodeRe
   for (const auto &[col, target_expr] : statement.target_expr_) {
     auto [_1, target_abstract_expr] = PlanExpression(*target_expr, scope);
     auto [_2, col_abstract_expr] = PlanColumnRef(*col, scope);
+    const auto &target = filter->OutputSchema().GetColumn(col_abstract_expr->GetColIdx());
+    const auto source_type = target_abstract_expr->GetReturnType().GetType();
+    if (target.GetType() != source_type) {
+      if (!Type::GetInstance(target.GetType())->IsCoercableFrom(source_type)) {
+        throw bustub::Exception("table schema mismatch");
+      }
+      target_abstract_expr = std::make_shared<TypeCastExpression>(std::move(target_abstract_expr), target);
+    }
     target_exprs[col_abstract_expr->GetColIdx()] = std::move(target_abstract_expr);
   }
 

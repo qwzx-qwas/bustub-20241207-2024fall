@@ -14,6 +14,7 @@
 
 #include <cstring>
 
+#include "common/exception.h"
 #include "storage/table/tuple.h"
 #include "type/value.h"
 
@@ -30,6 +31,9 @@ template <size_t KeySize>
 class GenericKey {
  public:
   inline void SetFromKey(const Tuple &tuple) {
+    if (tuple.GetLength() > KeySize) {
+      throw Exception(ExceptionType::OUT_OF_RANGE, "index key exceeds GenericKey capacity");
+    }
     // initialize to 0
     memset(data_, 0, KeySize);
     memcpy(data_, tuple.GetData(), tuple.GetLength());
@@ -68,6 +72,8 @@ class GenericKey {
 
   // actual location of data, extends past the end.
   char data_[KeySize];
+
+  static constexpr auto Capacity() -> size_t { return KeySize; }
 };
 
 /**

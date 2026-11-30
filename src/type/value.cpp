@@ -21,6 +21,40 @@
 #include "type/vector_type.h"
 
 namespace bustub {
+Value::Value(TypeId type) : value_{}, manage_data_(false), type_id_(type) {
+  size_.len_ = BUSTUB_VALUE_NULL;
+  switch (type) {
+    case TypeId::BOOLEAN:
+      value_.boolean_ = BUSTUB_BOOLEAN_NULL;
+      break;
+    case TypeId::TINYINT:
+      value_.tinyint_ = BUSTUB_INT8_NULL;
+      break;
+    case TypeId::SMALLINT:
+      value_.smallint_ = BUSTUB_INT16_NULL;
+      break;
+    case TypeId::INTEGER:
+      value_.integer_ = BUSTUB_INT32_NULL;
+      break;
+    case TypeId::BIGINT:
+      value_.bigint_ = BUSTUB_INT64_NULL;
+      break;
+    case TypeId::DECIMAL:
+      value_.decimal_ = BUSTUB_DECIMAL_NULL;
+      break;
+    case TypeId::TIMESTAMP:
+      value_.timestamp_ = BUSTUB_TIMESTAMP_NULL;
+      break;
+    case TypeId::VARCHAR:
+    case TypeId::VECTOR:
+      value_.varlen_ = nullptr;
+      break;
+    case TypeId::INVALID:
+      value_.bigint_ = 0;
+      break;
+  }
+}
+
 Value::Value(const Value &other) {
   type_id_ = other.type_id_;
   size_ = other.size_;

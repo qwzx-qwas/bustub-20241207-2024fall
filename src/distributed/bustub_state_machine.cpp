@@ -16,6 +16,7 @@
 
 #include "catalog/catalog_snapshot.h"
 #include "common/config.h"
+#include "distributed/row_validation.h"
 
 namespace bustub {
 
@@ -93,6 +94,8 @@ void BusTubStateMachine::ValidateProposal(const TransactionCommandBatch &batch) 
             ValidateReplicatedIndexV1({value.index_oid_, value.table_oid_, value.index_name_, value.key_columns_,
                                        value.index_type_, value.constraint_kind_},
                                       table->schema_);
+            ValidateIndexBuildRows(*table, {value.index_oid_, value.table_oid_, value.index_name_, value.key_columns_,
+                                            value.index_type_, value.constraint_kind_});
           } else {
             const auto row = LocateRow(value.table_oid_, value.primary_key_);
             if constexpr (std::is_same_v<T, InsertRowCommand>) {
@@ -104,6 +107,7 @@ void BusTubStateMachine::ValidateProposal(const TransactionCommandBatch &batch) 
                 throw std::runtime_error("proposal INSERT references a missing table");
               }
               const auto tuple = TupleCodecV1::Decode(value.complete_tuple_, table->schema_);
+              ValidateRowForWrite(tuple, table->schema_, catalog_->GetTableIndexes(table->name_));
               ValidateTupleKey(table, value.primary_key_, tuple);
             } else {
               if (!row.has_value() || row->meta_.ts_ < 0 ||
@@ -113,6 +117,7 @@ void BusTubStateMachine::ValidateProposal(const TransactionCommandBatch &batch) 
               }
               if constexpr (std::is_same_v<T, UpdateRowCommand>) {
                 const auto tuple = TupleCodecV1::Decode(value.complete_new_tuple_, row->table_->schema_);
+                ValidateRowForWrite(tuple, row->table_->schema_, catalog_->GetTableIndexes(row->table_->name_));
                 ValidateTupleKey(row->table_, value.primary_key_, tuple);
               }
             }
@@ -328,6 +333,9 @@ auto BusTubStateMachine::LocateRow(table_oid_t table_oid, const EncodedPrimaryKe
   const auto table = catalog_->GetTable(table_oid);
   const auto primary = ValidateTableKey(table, primary_key);
   Tuple key_tuple({PrimaryKeyCodecV1::Decode(primary_key)}, &primary->key_schema_);
+  if (key_tuple.GetLength() > primary->key_size_) {
+    return std::nullopt;
+  }
   std::vector<RID> rids;
   primary->index_->ScanKey(key_tuple, &rids, nullptr);
   std::optional<LocatedRow> result;
@@ -348,7 +356,7 @@ void BusTubStateMachine::ValidateTupleKey(const std::shared_ptr<TableInfo> &tabl
                                           const EncodedPrimaryKeyV1 &primary_key, const Tuple &tuple) {
   const auto column = table->replicated_primary_key_->column_oid_;
   if (!(PrimaryKeyCodecV1::Encode(tuple.GetValue(&table->schema_, column)) == primary_key)) {
-    throw std::runtime_error("replicated tuple does not match its logical primary key");
+    throw SqlRequestError("replicated tuple does not match its logical primary key");
   }
 }
 

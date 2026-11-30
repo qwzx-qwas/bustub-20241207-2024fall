@@ -17,15 +17,10 @@
 
 #include "catalog/catalog.h"
 #include "distributed/command.h"
+#include "distributed/sql_request_error.h"
 #include "execution/executor_context.h"
 
 namespace bustub {
-
-/** Deterministic SQL refusal, distinct from storage/executor failures. */
-class SqlRequestError : public std::runtime_error {
- public:
-  using std::runtime_error::runtime_error;
-};
 
 // Dependency identity is logical (table/key), never a tuple version or physical RID.
 struct SqlWritePlan {

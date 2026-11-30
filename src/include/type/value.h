@@ -48,7 +48,7 @@ class Value {
   friend class VectorType;
 
  public:
-  explicit Value(const TypeId type) : manage_data_(false), type_id_(type) { size_.len_ = BUSTUB_VALUE_NULL; }
+  explicit Value(TypeId type);
   // BOOLEAN and TINYINT
   Value(TypeId type, int8_t i);
   // DECIMAL
