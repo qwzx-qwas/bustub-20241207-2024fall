@@ -4106,4 +4106,97 @@ TEST(FinalPerformanceTest, S2DeltaValidationFailureInvalidatesBeforeDuplicateRet
     storage->Close();
   }
 }
+
+TEST(FinalPerformanceTest, B2SnapshotOfferQuotaBusyKeepsFloorAndRecoversOnSameRequestId) {
+  RetirementFixture f;
+  f.config.deployment_.raft_.max_owned_objects_ = 8;
+  f.config.deployment_.storage_.transactions_->gc_interval_ = std::chrono::milliseconds(2);
+  {
+    auto storage = OpenStorage(f);
+    RaftObjectStorage::Create(storage, f.config.deployment_.space_, f.config.deployment_.raft_);
+    storage->Close();
+  }
+  auto node = DistributedNode::Open(RetirementNodeConfig(f));
+  auto storage = DistributedNodeTestPeer::Storage(*node);
+  auto objects = DistributedNodeTestPeer::Objects(*node);
+  const auto space = f.config.deployment_.space_;
+  const auto created = storage->CreateObjectSpace(storage->Objects());
+  Durable(created.result_);
+  auto sender_objects = RaftObjectStorage::Create(storage, *created.space_, f.config.deployment_.raft_);
+  auto sender = SnapshotStore::OpenObjects(sender_objects);
+  auto files = std::make_shared<PosixDurableStorage>();
+  auto directory = NodeDirectory::Open(f.root / "source", files);
+  const ObjectPageDeployment deployment{storage, {256, {*created.space_, 5}}, f.config.deployment_.pages_->cache_};
+  auto source = BusTubRaftStateMachine::OpenObjectPages(directory.get(), files, 64, deployment);
+  ApplySql(*source, 1, "CREATE TABLE t(id int PRIMARY KEY, v varchar(512));");
+  std::string sql = "INSERT INTO t VALUES ";
+  for (int i = 1; i <= 64; ++i) {
+    if (i != 1) sql += ",";
+    sql += "(" + std::to_string(i) + ",'" + std::string(480, 'q') + "')";
+  }
+  ApplySql(*source, 2, sql + ";");
+  ASSERT_TRUE(source->RequestCheckpoint(2, 3));
+  source->DrainCheckpoint();
+  source.reset();
+  source = BusTubRaftStateMachine::OpenObjectPages(directory.get(), files, 64, deployment);
+  const auto base = sender->Capture(2, 3, *source);
+  ApplySql(*source, 3, "UPDATE t SET v = 'next' WHERE id = 1;");
+  const auto target = sender->Capture(3, 3, *source);
+  const auto offer = sender->OfferDelta(target);
+  ASSERT_TRUE(offer);
+  const auto plan = offer->plan_();
+  ASSERT_TRUE(plan);
+
+  node->Start();
+  storage->SetStoreMaintenance({});
+  uint64_t request = 1;
+  auto send = [&](const RaftMessage &message) {
+    DistributedNodeTestPeer::Receive(*node, message);
+    EXPECT_TRUE(AwaitRetirement([&] { return DistributedNodeTestPeer::Idle(*node); }));
+    EXPECT_FALSE(DistributedNodeTestPeer::FatalError(*node));
+  };
+  const auto base_input = sender->Input(base);
+  for (uint64_t offset = 0; offset < base.payload_size_;) {
+    const auto size = std::min<uint64_t>(64 * 1024, base.payload_size_ - offset);
+    send(S2Request({base.snapshot_id_, 2, 3, offset, base.payload_size_, base.payload_checksum_,
+                    offset + size == base.payload_size_, base_input.Read(offset, size)},
+                   request++));
+    offset += size;
+  }
+  ASSERT_EQ(node->HandleRequest(ClientStatusRequestV1{1}).published_applied_index_, 2U);
+
+  // Fill receiver Raft object ownership quota before sending SnapshotOfferRequest.
+  std::vector<uint64_t> fillers;
+  while (true) {
+    try {
+      fillers.push_back(RaftObjectStorageTestPeer::Candidate(*objects));
+    } catch (const ObjectOwnershipQuotaBusy &) {
+      break;
+    }
+  }
+  ASSERT_FALSE(fillers.empty());
+
+  const auto session = ++request;
+  send(SnapshotOfferRequest{3, 2, session, target, base});
+  EXPECT_FALSE(DistributedNodeTestPeer::FatalError(*node));
+  EXPECT_FALSE(DistributedNodeTestPeer::IncomingDelta(*node));
+
+  // Release filler objects and retry with the EXACT SAME request_id: floor must not have advanced.
+  for (const auto object : fillers) {
+    RaftObjectStorageTestPeer::Retire(*objects, object);
+  }
+  ASSERT_EQ(CollectRemoved(*objects, fillers.size()), fillers.size());
+
+  send(SnapshotOfferRequest{3, 2, session, target, base});
+  EXPECT_TRUE(DistributedNodeTestPeer::IncomingDelta(*node));
+  for (uint64_t offset = 0; offset < target.payload_size_;) {
+    auto chunk = plan->chunk_(offset, BUSTUB_PAGE_SIZE);
+    chunk.delta_session_ = session;
+    send(S2Request(chunk, ++request));
+    offset += chunk.reuse_ ? chunk.reuse_->length_ : chunk.data_.size();
+  }
+  EXPECT_EQ(node->HandleRequest(ClientStatusRequestV1{1}).published_applied_index_, 3U);
+  node->Stop();
+  source.reset();
+}
 }  // namespace bustub

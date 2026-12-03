@@ -4,6 +4,7 @@
 #include <utility>
 #include "common/byte_codec.h"
 #include "recovery/page_snapshot.h"
+#include "storage/disk/storage_error_policy.h"
 namespace bustub {
 auto ObjectSnapshotStore::HasCandidateBudget() const noexcept -> bool { return storage_->HasCandidateBudget(); }
 void ObjectSnapshotStore::SetSnapshotQuotaDeferred(bool deferred) noexcept { storage_->SetSnapshotQuotaDeferred(deferred); }
@@ -289,9 +290,15 @@ struct ObjectSnapshotStore::DeltaPlanCache {
   bool ready_{false};
   auto Get() -> std::optional<SnapshotDelta> {
     if (!ready_) {
-      result_ = build_();
-      ready_ = true;
-      build_ = {};
+      if (!build_) throw MetadataViewConflict();
+      try {
+        result_ = build_();
+        ready_ = true;
+        build_ = {};
+      } catch (...) {
+        if (IsTransientStorageBusy(std::current_exception())) build_ = {};
+        throw;
+      }
     }
     return result_;
   }
@@ -300,7 +307,8 @@ struct ObjectSnapshotStore::DeltaPlanCache {
 auto ObjectSnapshotStore::OfferDelta(const RaftSnapshot &target) -> std::optional<SnapshotDeltaOffer> {
   const auto &base = transfer_base_ ? transfer_base_ : previous_;
   if (!latest_ || !base || !SameSnapshot(target, latest_->info_)) return std::nullopt;
-  if (!plan_cache_) {
+  auto cached = plan_cache_.lock();
+  if (!cached || (!cached->ready_ && !cached->build_)) {
     auto input = Source(*latest_), base_input = Source(*base);
     // Only the fixed header is needed to recognize the native format.
     const std::vector<std::byte> magic(PAGE_SNAPSHOT_MAGIC.begin(), PAGE_SNAPSHOT_MAGIC.end());
@@ -380,16 +388,17 @@ auto ObjectSnapshotStore::OfferDelta(const RaftSnapshot &target) -> std::optiona
             return chunk;
           }};
     };
-    plan_cache_ = std::move(cache);
+    cached = std::move(cache);
+    plan_cache_ = cached;
   }
-  return SnapshotDeltaOffer{base->info_, [cache = plan_cache_] { return cache->Get(); }};
+  return SnapshotDeltaOffer{base->info_, [cache = std::move(cached)] { return cache->Get(); }};
 }
 
 auto ObjectSnapshotStore::BeginDelta(const RaftSnapshot &target, const RaftSnapshot &base, uint64_t session) -> bool {
   if (session == 0 || target.snapshot_id_.empty() || target.snapshot_id_.size() > 256 || target.payload_size_ == 0 ||
       target.payload_size_ > storage_->options_.max_snapshot_bytes_ || target.payload_size_ % BUSTUB_PAGE_SIZE != 0 ||
       target.last_included_index_ <= base.last_included_index_)
-    throw std::invalid_argument("invalid delta offer");
+    throw SnapshotProtocolError("invalid delta offer");
   std::optional<Body> source;
   for (const auto *b : {&latest_, &previous_, &transfer_base_})
     if (*b && SameSnapshot((*b)->info_, base)) source = **b;
@@ -434,7 +443,7 @@ auto ObjectSnapshotStore::StageDelta(const SnapshotChunk &chunk) -> SnapshotStag
       size > info.payload_size_ - chunk.offset_ || chunk.done_ != (chunk.offset_ + size == info.payload_size_) ||
       (chunk.reuse_ && (!chunk.data_.empty() || chunk.reuse_->offset_ > delta.base_input_.size_ ||
                         size > delta.base_input_.size_ - chunk.reuse_->offset_)))
-    throw std::invalid_argument("invalid delta range or target identity");
+    throw SnapshotProtocolError("invalid delta range or target identity");
   if (chunk.offset_ < d.received_) {
     const auto it = std::lower_bound(delta.parts_.begin(), delta.parts_.end(), chunk.offset_,
                                      [](const Part &p, uint64_t offset) { return p.offset_ < offset; });
@@ -501,18 +510,18 @@ void ObjectSnapshotStore::FinishDelta() {
 auto ObjectSnapshotStore::Stage(const SnapshotChunk &chunk) -> SnapshotStageResult {
   if (chunk.delta_session_ != 0) return StageDelta(chunk);
   if (download_ && download_->invalidated_) throw SnapshotProtocolError("snapshot receive invalidated");
-  if (chunk.reuse_) throw std::invalid_argument("reuse without a delta session");
+  if (chunk.reuse_) throw SnapshotProtocolError("reuse without a delta session");
   if (download_ && download_->delta_) Cancel(download_->body_.info_.snapshot_id_);
   if (chunk.snapshot_id_.empty() || chunk.snapshot_id_.size() > 256 ||
       chunk.total_size_ > storage_->options_.max_snapshot_bytes_ || chunk.offset_ > chunk.total_size_ ||
       chunk.data_.size() > chunk.total_size_ - chunk.offset_ ||
       (chunk.last_included_index_ == 0 && chunk.last_included_term_ != 0) ||
       (chunk.done_ && chunk.offset_ + chunk.data_.size() != chunk.total_size_)) {
-    throw std::invalid_argument("invalid snapshot chunk");
+    throw SnapshotProtocolError("invalid snapshot chunk");
   }
   if (!download_ || download_->body_.info_.snapshot_id_ != chunk.snapshot_id_) {
     if (chunk.offset_ != 0) {
-      throw std::invalid_argument("snapshot receive must start from zero");
+      throw SnapshotProtocolError("snapshot receive must start from zero");
     }
     Body body{{1, latest_ ? latest_->info_.generation_ + 1 : 1, chunk.snapshot_id_, chunk.last_included_index_,
                chunk.last_included_term_, chunk.total_size_, chunk.payload_checksum_},
@@ -538,7 +547,7 @@ auto ObjectSnapshotStore::Stage(const SnapshotChunk &chunk) -> SnapshotStageResu
   if (info.last_included_index_ != chunk.last_included_index_ ||
       info.last_included_term_ != chunk.last_included_term_ || info.payload_size_ != chunk.total_size_ ||
       info.payload_checksum_ != chunk.payload_checksum_) {
-    throw std::invalid_argument("snapshot chunk metadata drift");
+    throw SnapshotProtocolError("snapshot chunk metadata drift");
   }
   if (chunk.offset_ < d.received_ || d.complete_) {
     if (chunk.offset_ > d.received_ || chunk.data_.size() > d.received_ - chunk.offset_ ||
@@ -550,7 +559,7 @@ auto ObjectSnapshotStore::Stage(const SnapshotChunk &chunk) -> SnapshotStageResu
     }
   } else {
     if (chunk.offset_ != d.received_) {
-      throw std::invalid_argument("out of order snapshot chunk");
+      throw SnapshotProtocolError("out of order snapshot chunk");
     }
     if (!chunk.data_.empty()) {
       storage_->AppendCancelOnDrain(d.body_.object_, chunk.data_);
@@ -566,7 +575,7 @@ auto ObjectSnapshotStore::Stage(const SnapshotChunk &chunk) -> SnapshotStageResu
     return {SnapshotStageStatus::COMPLETE, d.received_};
   }
   if (d.received_ == info.payload_size_) {
-    throw std::invalid_argument("final snapshot chunk missing done");
+    throw SnapshotProtocolError("final snapshot chunk missing done");
   }
   return {SnapshotStageStatus::IN_PROGRESS, d.received_};
 }

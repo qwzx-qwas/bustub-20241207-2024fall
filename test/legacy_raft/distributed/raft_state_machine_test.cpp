@@ -22,6 +22,9 @@
 #include "distributed/client_protocol.h"
 #include "distributed/raft_state_machine.h"
 #include "gtest/gtest.h"
+#include "raft/snapshot_store.h"
+#include "recovery/page_snapshot.h"
+#include "storage/disk/object_transaction.h"
 #include "type/value_factory.h"
 
 namespace bustub {
@@ -396,6 +399,51 @@ TEST(BusTubRaftStateMachineTest, CastHelpersTagInvalidUserValuesExplicitly) {
     FAIL() << "invalid factory cast was accepted";
   } catch (const Exception &e) {
     EXPECT_EQ(e.GetType(), ExceptionType::CONVERSION);
+  }
+}
+
+TEST(BusTubRaftStateMachineTest, PrepareSnapshotSeparatesProtocolErrorsFromStorageErrors) {
+  auto storage = std::make_shared<PosixDurableStorage>();
+  const auto root = AdapterRoot("prepare-protocol-vs-io");
+  storage->RemoveTree(root);
+  ScopedStorageRoot cleanup(storage, root);
+  auto directory = NodeDirectory::Open(root, storage);
+  auto machine = BusTubRaftStateMachine::Open(directory.get(), storage, 32);
+
+  // 1. Corrupt native page snapshot header (PageSnapshotFormatError) -> SnapshotProtocolError.
+  std::vector<std::byte> bad_page(2 * BUSTUB_PAGE_SIZE, std::byte{0});
+  std::copy(PAGE_SNAPSHOT_MAGIC.begin(), PAGE_SNAPSHOT_MAGIC.end(), bad_page.begin());
+  bad_page[11] = std::byte{9};  // Unsupported format version -> PageSnapshotFormatError.
+  SnapshotInput bad_page_input{0, bad_page.size(), [&](uint64_t off, size_t len) {
+                                 return std::vector<std::byte>(bad_page.begin() + static_cast<ptrdiff_t>(off),
+                                                               bad_page.begin() + static_cast<ptrdiff_t>(off + len));
+                               }};
+  EXPECT_THROW(machine->PrepareSnapshot(bad_page_input, 1), SnapshotProtocolError);
+
+  // 2. Undersized non-native payload -> SnapshotProtocolError.
+  std::vector<std::byte> tiny{std::byte{1}, std::byte{2}};
+  SnapshotInput tiny_input{0, tiny.size(), [&](uint64_t off, size_t len) {
+                             return std::vector<std::byte>(tiny.begin() + static_cast<ptrdiff_t>(off),
+                                                           tiny.begin() + static_cast<ptrdiff_t>(off + len));
+                           }};
+  EXPECT_THROW(machine->PrepareSnapshot(tiny_input, 1), SnapshotProtocolError);
+
+  // 3. Transient storage busy from SnapshotInput::Read must propagate untouched (NOT SnapshotProtocolError).
+  SnapshotInput busy_input{0, 2 * BUSTUB_PAGE_SIZE,
+                           [](uint64_t, size_t) -> std::vector<std::byte> { throw MetadataCommitBusy("busy"); }};
+  EXPECT_THROW(machine->PrepareSnapshot(busy_input, 1), MetadataCommitBusy);
+
+  // 4. Local storage I/O error from SnapshotInput::Read must NOT be converted into SnapshotProtocolError.
+  SnapshotInput io_error_input{0, 2 * BUSTUB_PAGE_SIZE, [](uint64_t, size_t) -> std::vector<std::byte> {
+                                 throw std::runtime_error("simulated local disk EIO");
+                               }};
+  try {
+    static_cast<void>(machine->PrepareSnapshot(io_error_input, 1));
+    FAIL() << "expected local I/O error";
+  } catch (const SnapshotProtocolError &) {
+    FAIL() << "local storage I/O error was swallowed as SnapshotProtocolError";
+  } catch (const std::runtime_error &e) {
+    EXPECT_NE(std::string(e.what()).find("simulated local disk EIO"), std::string::npos);
   }
 }
 

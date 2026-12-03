@@ -67,7 +67,7 @@ auto GenerationName(uint64_t generation) -> std::string {
 
 auto ReadExact(const SnapshotInput &slice, size_t maximum_size, std::string_view name) -> std::vector<std::byte> {
   if (slice.size_ > maximum_size) {
-    throw std::runtime_error(std::string(name) + " exceeds its limit");
+    throw SnapshotProtocolError(std::string(name) + " exceeds its limit");
   }
   auto bytes = slice.Read(0, static_cast<size_t>(slice.size_));
   if (bytes.size() != slice.size_) {
@@ -701,11 +701,17 @@ auto BusTubRaftStateMachine::WriteCapturedSnapshot(CapturedCheckpoint &captured,
 auto BusTubRaftStateMachine::BuildSnapshotState(const SnapshotInput &payload, uint64_t index,
                                                 const std::filesystem::path &directory)
     -> std::unique_ptr<WorkingState> {
-  const auto directory_info = ReadPageSnapshotDirectory(payload, index);
+  const auto directory_info = [&] {
+    try {
+      return ReadPageSnapshotDirectory(payload, index);
+    } catch (const PageSnapshotFormatError &error) {
+      throw SnapshotProtocolError(error.what());
+    }
+  }();
   if (!directory_info) {
     const auto bundle = BusTubSnapshotBundleCodec::Read(payload);
     if (bundle.last_included_index_ != index || index >= TXN_START_ID) {
-      throw std::runtime_error("BusTub streamed snapshot bundle index mismatch");
+      throw SnapshotProtocolError("BusTub streamed snapshot bundle index mismatch");
     }
     return BuildWorkingState(bundle, directory);
   }
@@ -739,7 +745,7 @@ auto BusTubRaftStateMachine::BuildSnapshotState(const SnapshotInput &payload, ui
     payload.ReadInto(header_size + i * BUSTUB_PAGE_SIZE, data, BUSTUB_PAGE_SIZE, guard);
     body_crc = Crc32cExtend(body_crc, data, BUSTUB_PAGE_SIZE);
   }
-  if (body_crc != expected_crc) throw std::runtime_error("page snapshot checksum mismatch");
+  if (body_crc != expected_crc) throw SnapshotProtocolError("page snapshot checksum mismatch");
   return FinishWorkingState(std::move(state), index, catalog, sessions, false);
 }
 
@@ -831,12 +837,12 @@ auto BusTubSnapshotBundleCodec::Read(const SnapshotInput &payload) -> BusTubSnap
   constexpr uint64_t fixed_bytes = BUNDLE_MAGIC.size() + sizeof(uint32_t) * 2 + sizeof(uint64_t) * 4;
   const auto payload_range = StorageByteRange::Create(payload.offset_, payload.size_);
   if (!payload_range.has_value() || payload.size_ < fixed_bytes || payload.size_ > MAX_STREAM_BUNDLE_BYTES) {
-    throw std::runtime_error("invalid streamed BusTub snapshot bundle size");
+    throw SnapshotProtocolError("invalid streamed BusTub snapshot bundle size");
   }
   const auto slice_at = [&](uint64_t offset, uint64_t size) -> SnapshotInput {
     const auto range = payload_range->Subrange(offset, size);
     if (!range.has_value()) {
-      throw std::runtime_error("file range exceeds streamed BusTub snapshot bundle");
+      throw SnapshotProtocolError("file range exceeds streamed BusTub snapshot bundle");
     }
     return payload.Slice(offset, size);
   };
@@ -850,7 +856,7 @@ auto BusTubSnapshotBundleCodec::Read(const SnapshotInput &payload) -> BusTubSnap
   ByteReader header(first);
   if (header.ReadBytes(BUNDLE_MAGIC.size()) != std::vector<std::byte>(BUNDLE_MAGIC.begin(), BUNDLE_MAGIC.end()) ||
       header.ReadU32() != FORMAT_VERSION) {
-    throw std::runtime_error("unsupported streamed BusTub snapshot bundle");
+    throw SnapshotProtocolError("unsupported streamed BusTub snapshot bundle");
   }
   BusTubSnapshotBundleView result{};
   result.last_included_index_ = header.ReadU64();
@@ -861,19 +867,19 @@ auto BusTubSnapshotBundleCodec::Read(const SnapshotInput &payload) -> BusTubSnap
   const auto catalog_size = read_u64(cursor);
   cursor += sizeof(uint64_t);
   if (catalog_size > CatalogSnapshotCodec::MAX_CATALOG_BYTES) {
-    throw std::runtime_error("catalog file exceeds streamed snapshot bundle");
+    throw SnapshotProtocolError("catalog file exceeds streamed snapshot bundle");
   }
   result.catalog_ = slice_at(cursor, catalog_size);
   cursor += catalog_size;
   const auto session_size = read_u64(cursor);
   cursor += sizeof(uint64_t);
   if (session_size > 64U * 1024U * 1024U) {
-    throw std::runtime_error("session file exceeds streamed snapshot bundle");
+    throw SnapshotProtocolError("session file exceeds streamed snapshot bundle");
   }
   result.sessions_ = slice_at(cursor, session_size);
   cursor += session_size;
   if (payload.size_ - cursor != sizeof(uint32_t)) {
-    throw std::runtime_error("session file exceeds streamed snapshot bundle");
+    throw SnapshotProtocolError("session file exceeds streamed snapshot bundle");
   }
 
   const auto protected_body = slice_at(BUNDLE_MAGIC.size(), payload.size_ - BUNDLE_MAGIC.size() - sizeof(uint32_t));
@@ -881,7 +887,7 @@ auto BusTubSnapshotBundleCodec::Read(const SnapshotInput &payload) -> BusTubSnap
       ReadExact(slice_at(cursor, sizeof(uint32_t)), sizeof(uint32_t), "snapshot bundle checksum");
   ByteReader expected(expected_bytes);
   if (ChecksumSlice(protected_body) != expected.ReadU32()) {
-    throw std::runtime_error("streamed BusTub snapshot bundle checksum mismatch");
+    throw SnapshotProtocolError("streamed BusTub snapshot bundle checksum mismatch");
   }
   return result;
 }
@@ -1062,17 +1068,26 @@ auto BusTubRaftStateMachine::FinishWorkingState(std::unique_ptr<WorkingState> st
                                                 const std::vector<std::byte> &catalog_bytes,
                                                 const std::vector<std::byte> &session_bytes, bool canonical)
     -> std::unique_ptr<WorkingState> {
-  const auto catalog_snapshot = CatalogSnapshotCodec::Decode(catalog_bytes);
-  ValidateReplicatedCatalogV1(catalog_snapshot);
   auto sessions = std::make_unique<SessionTable>();
-  SessionSnapshotCodec::DecodeInto(session_bytes, sessions.get());
-  sessions->ValidateSnapshotBoundary(last_included_index);
+  // Only these in-memory decoders/validators consume untrusted input. Restore
+  // below reads/writes local pages and must preserve storage exception types.
+  const auto catalog_snapshot = [&] {
+    try {
+      auto decoded = CatalogSnapshotCodec::Decode(catalog_bytes);
+      ValidateReplicatedCatalogV1(decoded);
+      SessionSnapshotCodec::DecodeInto(session_bytes, sessions.get());
+      sessions->ValidateSnapshotBoundary(last_included_index);
+      return decoded;
+    } catch (const std::runtime_error &error) {
+      throw SnapshotProtocolError(error.what());
+    }
+  }();
   state->catalog_ = std::make_unique<Catalog>(state->buffer_pool_manager_.get(), nullptr, nullptr);
   CatalogSnapshotCodec::Restore(
       catalog_snapshot, state->catalog_.get(), state->buffer_pool_manager_.get(), nullptr,
       [canonical, last_included_index](const TupleMeta &meta) {
         if ((canonical && meta.is_deleted_) || meta.ts_ < 0 || static_cast<uint64_t>(meta.ts_) > last_included_index)
-          throw std::runtime_error("BusTub snapshot row timestamp exceeds its included index");
+          throw SnapshotProtocolError("BusTub snapshot row timestamp exceeds its included index");
       });
   state->sessions_ = std::move(sessions);
   state->transaction_manager_ = std::make_unique<TransactionManager>();
@@ -1085,6 +1100,8 @@ auto BusTubRaftStateMachine::FinishWorkingState(std::unique_ptr<WorkingState> st
 auto BusTubRaftStateMachine::BuildWorkingState(const BusTubSnapshotBundleView &bundle,
                                                const std::filesystem::path &directory)
     -> std::unique_ptr<WorkingState> {
+  if (bundle.database_.size_ % BUSTUB_PAGE_SIZE != 0 || bundle.database_.size_ / BUSTUB_PAGE_SIZE > INT32_MAX)
+    throw SnapshotProtocolError("snapshot database page geometry is invalid");
   storage_->RemoveTree(directory);
   storage_->CreateDirectories(directory);
   CopySlice(storage_.get(), bundle.database_, directory / "db.bustub");

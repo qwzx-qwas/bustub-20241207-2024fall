@@ -30,6 +30,7 @@
 #include "raft/in_memory_raft_transport.h"
 #include "raft/persistent_state.h"
 #include "raft/synchronous_test_node.h"
+#include "storage/disk/object_transaction.h"
 
 namespace bustub {
 
@@ -2292,6 +2293,124 @@ TEST(RaftNodeTest, InternalValidationFailureFailStopsBeforeAppending) {
   EXPECT_EQ(cluster.Node(1).Role(), RaftRole::STOPPED);
   EXPECT_EQ(cluster.Node(1).LastLogIndex(), tip);
   EXPECT_FALSE(cluster.Node(1).TakeProposalResult(attempt->attempt_id_, 0));
+}
+
+TEST(RaftNodeTest, SnapshotOfferErrorDefersRetryAndInvalidOffsetDropsWithoutFailStop) {
+  ThreeNodeKvCluster cluster("snapshot-retry-backoff");
+  cluster.ElectOne();
+  cluster.Transport().SetLinkEnabled(1, 3, false);
+  cluster.Transport().SetLinkEnabled(3, 1, false);
+  const auto payload = KvCommandCodec::Encode({1, KvOperation::PUT, "blob", std::string(100000, 'x')});
+  ASSERT_EQ(cluster.Node(1).Propose(EntryType::KV_COMMAND, payload), 2);
+  cluster.Transport().DeliverAll();
+  ASSERT_EQ(cluster.Node(1).CreateSnapshot().last_included_index_, 2);
+  ASSERT_EQ(cluster.Node(1).Propose(EntryType::KV_COMMAND, KvCommandCodec::Encode({1, KvOperation::PUT, "k", "v"})), 3);
+  cluster.Transport().DeliverAll();
+  ASSERT_EQ(cluster.Node(1).CreateSnapshot().last_included_index_, 3);
+  ASSERT_EQ(cluster.Node(1).Propose(EntryType::KV_COMMAND, KvCommandCodec::Encode({1, KvOperation::PUT, "k2", "v2"})),
+            4);
+  cluster.Transport().DeliverAll();
+  ASSERT_EQ(cluster.Node(1).CreateSnapshot().last_included_index_, 4);
+  cluster.Transport().Clear();
+
+  // Trigger snapshot offer to compacted peer 3.
+  cluster.Transport().SetLinkEnabled(1, 3, true);
+  cluster.Transport().SetLinkEnabled(3, 1, true);
+  cluster.Node(1).Tick(150);
+  auto messages = cluster.Transport().TakeAll();
+  uint64_t offer_id = 0;
+  for (const auto &env : messages) {
+    if (env.to_ == 3 && std::holds_alternative<SnapshotOfferRequest>(env.message_)) {
+      offer_id = std::get<SnapshotOfferRequest>(env.message_).request_id_;
+    }
+  }
+  ASSERT_GT(offer_id, 0U);
+
+  // Follower returns SnapshotOfferStatus::Error -> Leader drops transfer and applies backoff.
+  cluster.Node(1).Receive(3, SnapshotOfferResponse{cluster.Node(1).CurrentTerm(), offer_id,
+                                                   SnapshotOfferStatus::Error, true});
+  EXPECT_EQ(cluster.Node(1).Role(), RaftRole::LEADER);
+  cluster.Transport().Clear();
+
+  // Tick before backoff (heartbeat_interval_ms = 50) expires: no immediate new Offer to peer 3.
+  cluster.Node(1).Tick(170);
+  messages = cluster.Transport().TakeAll();
+  bool resent_early = false;
+  for (const auto &env : messages) {
+    if (env.to_ == 3 && std::holds_alternative<SnapshotOfferRequest>(env.message_)) resent_early = true;
+  }
+  EXPECT_FALSE(resent_early);
+
+  // Tick past backoff: Leader sends a new Offer to peer 3.
+  cluster.Node(1).Tick(210);
+  messages = cluster.Transport().TakeAll();
+  uint64_t second_offer_id = 0;
+  for (const auto &env : messages) {
+    if (env.to_ == 3 && std::holds_alternative<SnapshotOfferRequest>(env.message_)) {
+      second_offer_id = std::get<SnapshotOfferRequest>(env.message_).request_id_;
+    }
+  }
+  ASSERT_GT(second_offer_id, offer_id);
+
+  // Accept full fallback, wait for first chunk to be sent, then reply with invalid non-advancing offset.
+  cluster.Node(1).Receive(3, SnapshotOfferResponse{cluster.Node(1).CurrentTerm(), second_offer_id,
+                                                   SnapshotOfferStatus::Unsupported, true});
+  uint64_t chunk_req_id = 0;
+  for (int spin = 0; spin < 50 && chunk_req_id == 0; ++spin) {
+    cluster.Node(1).Tick(210);
+    for (const auto &env : cluster.Transport().TakeAll()) {
+      if (env.to_ == 3 && std::holds_alternative<InstallSnapshotRequest>(env.message_)) {
+        chunk_req_id = std::get<InstallSnapshotRequest>(env.message_).request_id_;
+      }
+    }
+    if (chunk_req_id == 0) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  ASSERT_GT(chunk_req_id, 0U);
+
+  // Malformed next_offset_ == 0 (non-advancing) must drop transfer cleanly without Leader FailStop.
+  cluster.Node(1).Receive(3, InstallSnapshotResponse{cluster.Node(1).CurrentTerm(), chunk_req_id, true, false, false, 0,
+                                                     0});
+  EXPECT_EQ(cluster.Node(1).Role(), RaftRole::LEADER);
+}
+
+TEST(RaftNodeTest, PrepareSnapshotTransientBusyNacksWithoutFailStop) {
+  ThreeNodeKvCluster cluster("snapshot-prepare-busy");
+  cluster.ElectOne();
+  class BusyOnceMachine : public KvStateMachine {
+   public:
+    explicit BusyOnceMachine(const KvStateMachine &base) : KvStateMachine(base) {}
+    auto PrepareSnapshot(const SnapshotInput &payload, uint64_t index) -> std::unique_ptr<PreparedSnapshot> override {
+      if (throw_busy_) {
+        throw_busy_ = false;
+        throw MetadataCommitBusy("busy");
+      }
+      return KvStateMachine::PrepareSnapshot(payload, index);
+    }
+    bool throw_busy_{true};
+  };
+  auto busy_machine = std::make_shared<BusyOnceMachine>(cluster.Machine(3));
+  RaftNodeTestPeer::ReplaceMachine(cluster.Node(3), busy_machine);
+
+  cluster.Transport().SetLinkEnabled(1, 3, false);
+  cluster.Transport().SetLinkEnabled(3, 1, false);
+  ASSERT_EQ(cluster.Node(1).Propose(EntryType::KV_COMMAND, KvCommandCodec::Encode({1, KvOperation::PUT, "a", "1"})), 2);
+  cluster.Transport().DeliverAll();
+  ASSERT_EQ(cluster.Node(1).CreateSnapshot().last_included_index_, 2);
+  ASSERT_EQ(cluster.Node(1).Propose(EntryType::KV_COMMAND, KvCommandCodec::Encode({1, KvOperation::PUT, "b", "2"})), 3);
+  cluster.Transport().DeliverAll();
+  ASSERT_EQ(cluster.Node(1).CreateSnapshot().last_included_index_, 3);
+  cluster.Transport().Clear();
+
+  cluster.Transport().SetLinkEnabled(1, 3, true);
+  cluster.Transport().SetLinkEnabled(3, 1, true);
+  for (uint64_t t = 200; t <= 800 && cluster.Node(3).PublishedAppliedIndex() < 3; t += 60) {
+    cluster.Node(1).Tick(t);
+    cluster.Transport().DeliverAll();
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  EXPECT_FALSE(busy_machine->throw_busy_);
+  EXPECT_EQ(cluster.Node(3).Role(), RaftRole::FOLLOWER);
+  EXPECT_EQ(cluster.Node(3).PublishedAppliedIndex(), 3U);
 }
 
 }  // namespace bustub

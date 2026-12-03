@@ -60,7 +60,7 @@ class ObjectSnapshotStore {
   // The third slot is a content-only transfer base, never a recovery/log floor.
   std::optional<Body> latest_, previous_, transfer_base_;
   struct DeltaPlanCache;
-  std::shared_ptr<DeltaPlanCache> plan_cache_;
+  std::weak_ptr<DeltaPlanCache> plan_cache_;
   std::optional<Download> download_;
 };
 }  // namespace bustub

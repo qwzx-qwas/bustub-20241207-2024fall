@@ -159,6 +159,7 @@ class RaftNode {
   auto Handle(NodeId from, const SnapshotOfferRequest &request) -> Operation;
   auto Handle(NodeId from, const SnapshotOfferResponse &response) -> Operation;
   auto CancelIncomingDelta() -> Operation;
+  void DeferSnapshotRetry(NodeId peer);
   auto PollSnapshotTasks() -> Operation;
 
   void Send(NodeId to, RaftMessage message);
@@ -227,6 +228,7 @@ class RaftNode {
     bool offering_{false};
   };
   std::map<NodeId, SnapshotTransfer> snapshot_transfers_;
+  std::map<NodeId, uint64_t> snapshot_retry_deadlines_;
   struct IncomingDelta {
     uint64_t term_, leader_, session_, deadline_;
     std::string target_;

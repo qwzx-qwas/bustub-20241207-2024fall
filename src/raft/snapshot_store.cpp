@@ -537,7 +537,7 @@ auto SnapshotStore::StageChunk(const SnapshotChunk &chunk) -> SnapshotStageResul
   if (object_) {
     return object_->Stage(chunk);
   }
-  if (chunk.delta_session_ != 0 || chunk.reuse_) throw std::invalid_argument("file store does not accept delta chunks");
+  if (chunk.delta_session_ != 0 || chunk.reuse_) throw SnapshotProtocolError("file store does not accept delta chunks");
 
   if (chunk.snapshot_id_.empty() || chunk.snapshot_id_.size() > 256 || chunk.total_size_ > MAX_SNAPSHOT_BYTES || chunk.data_.size() > chunk.total_size_ ||
       chunk.offset_ > chunk.total_size_ - chunk.data_.size() ||

@@ -19,9 +19,11 @@
 #include <utility>
 
 #include "distributed/sql_request_error.h"
+#include "common/config.h"
 #include "raft/object_storage.h"
 #include "snapshot_tasks.h"
 #include "storage/disk/node_storage.h"
+#include "storage/disk/storage_error_policy.h"
 
 namespace bustub {
 namespace {
@@ -375,6 +377,7 @@ void RaftNode::FailStop() {
   next_index_.clear();
   match_index_.clear();
   snapshot_transfers_.clear();
+  snapshot_retry_deadlines_.clear();
   pending_read_indexes_.clear();
   completed_read_indexes_.clear();
 }
@@ -520,6 +523,7 @@ auto RaftNode::BecomeLeader() -> Operation {
   match_index_.clear();
   last_request_id_.clear();
   snapshot_transfers_.clear();
+  snapshot_retry_deadlines_.clear();
   pending_read_indexes_.clear();
   completed_read_indexes_.clear();
   const auto initial_next = durable_tip_ + 1;
@@ -558,6 +562,7 @@ auto RaftNode::ObserveHigherTerm(uint64_t term) -> Operation {
   next_index_.clear();
   match_index_.clear();
   snapshot_transfers_.clear();
+  snapshot_retry_deadlines_.clear();
   pending_read_indexes_.clear();
   completed_read_indexes_.clear();
   ResetElectionDeadline();
@@ -795,6 +800,7 @@ auto RaftNode::Handle(NodeId from, const SnapshotOfferRequest &request) -> Opera
     ResetElectionDeadline();
     if (request.target_.last_included_index_ > published_applied_index_) {
       bool failed = false;
+      bool cancelled = false;
       try {
         if (request.extended_ && incoming_encoding_ && incoming_encoding_->term_ == request.term_ &&
             incoming_encoding_->leader_ == from && incoming_encoding_->session_ == request.request_id_ &&
@@ -810,7 +816,6 @@ auto RaftNode::Handle(NodeId from, const SnapshotOfferRequest &request) -> Opera
         } else if (request.request_id_ <= snapshot_request_floor_) {
           status = SnapshotOfferStatus::Error;
         } else {
-          snapshot_request_floor_ = request.request_id_;
           co_await CancelIncomingDelta();
           if (!request.base_.snapshot_id_.empty() && (co_await Slow([&] {
                 return snapshot_store_->BeginDelta(request.target_, request.base_, request.request_id_);
@@ -819,9 +824,22 @@ auto RaftNode::Handle(NodeId from, const SnapshotOfferRequest &request) -> Opera
                                             request.target_.snapshot_id_};
             status = SnapshotOfferStatus::Accepted;
           }
+          // The serialized operation establishes delta or full-fallback acceptance
+          // before fencing older requests. A rejected admission can reuse its ID.
+          snapshot_request_floor_ = request.request_id_;
         }
-      } catch (const std::exception &) {
+      } catch (const ObjectRetryCancelled &) {
+        if (!draining_) throw;
+        cancelled = true;
+      } catch (const SnapshotProtocolError &) {
         failed = true;
+      } catch (...) {
+        if (!IsTransientStorageBusy(std::current_exception())) throw;
+        failed = true;
+      }
+      if (cancelled) {
+        co_await CancelIncomingDelta();
+        co_return;
       }
       if (failed) {
         co_await CancelIncomingDelta();
@@ -848,13 +866,21 @@ auto RaftNode::Handle(NodeId from, const SnapshotOfferResponse &response) -> Ope
     co_return;
   auto &t = it->second;
   if (response.status_ == SnapshotOfferStatus::Error) {
+    DeferSnapshotRetry(from);
     snapshot_transfers_.erase(it);
     co_return;
   }
   t.offering_ = false;
   t.compression_ = response.extended_;
-  if (response.status_ == SnapshotOfferStatus::Accepted && t.offer_)
-    t.delta_ = co_await Slow([&] { return t.offer_->plan_(); });
+  try {
+    if (response.status_ == SnapshotOfferStatus::Accepted && t.offer_)
+      t.delta_ = co_await Slow([&] { return t.offer_->plan_(); });
+  } catch (...) {
+    if (!IsTransientStorageBusy(std::current_exception())) throw;
+    DeferSnapshotRetry(from);
+    snapshot_transfers_.erase(it);
+    co_return;
+  }
   t.offer_.reset();
   t.request_id_ = ++last_request_id_[from];
   co_await SendSnapshot(from);
@@ -944,7 +970,10 @@ auto RaftNode::Handle(NodeId from, const InstallSnapshotRequest &request) -> Ope
     cancelled = true;
   } catch (const SnapshotProtocolError &) {
     // Peer input can be rejected without poisoning local storage.
-  } catch (const std::invalid_argument &) {
+  } catch (...) {
+    if (!IsTransientStorageBusy(std::current_exception())) throw;
+    // Duplicate comparison or final delta verification abandoned its read view.
+    // Discard the receive, including any partially assembled delta object.
   }
   // Every other exception propagates without touching candidate ownership.
   if (!staged_result) {
@@ -973,7 +1002,23 @@ auto RaftNode::Handle(NodeId from, const InstallSnapshotRequest &request) -> Ope
     co_return;
   }
   const auto staged = co_await Slow([&] { return snapshot_store_->Staged(request.snapshot_id_); });
-  const auto staged_payload = co_await Slow([&] { return snapshot_store_->StagedInput(request.snapshot_id_); });
+  std::optional<SnapshotInput> staged_payload;
+  bool staged_busy = false;
+  try {
+    staged_payload = co_await Slow([&] { return snapshot_store_->StagedInput(request.snapshot_id_); });
+  } catch (...) {
+    if (!IsTransientStorageBusy(std::current_exception())) throw;
+    staged_busy = true;
+  }
+  if (staged_busy) {
+    co_await Slow([&] {
+      snapshot_store_->CancelStaged(request.snapshot_id_);
+      return true;
+    });
+    incoming_delta_.reset();
+    Send(from, InstallSnapshotResponse{hard_state_.current_term_, request.request_id_, false, false, false, 0, 0});
+    co_return;
+  }
   if (!staged.has_value() || !staged_payload.has_value()) {
     Send(from, InstallSnapshotResponse{hard_state_.current_term_, request.request_id_, false, false, false, 0, 0});
     co_return;
@@ -1007,7 +1052,8 @@ auto RaftNode::Handle(NodeId from, const InstallSnapshotRequest &request) -> Ope
         } catch (const SnapshotProtocolError &) {
           snapshot_store_->CancelStaged(request.snapshot_id_);
           return {};
-        } catch (const std::invalid_argument &) {
+        } catch (...) {
+          if (!IsTransientStorageBusy(std::current_exception())) throw;
           snapshot_store_->CancelStaged(request.snapshot_id_);
           return {};
         }
@@ -1081,11 +1127,14 @@ auto RaftNode::Handle(NodeId from, const InstallSnapshotResponse &response) -> O
     co_return;
   }
   if (!response.success_) {
+    DeferSnapshotRetry(from);
     snapshot_transfers_.erase(transfer);
     co_return;
   }
   if (!response.complete_) {
-    if (response.stale_ || response.next_offset_ < transfer->second.end_offset_ ||
+    if (response.stale_ || response.next_offset_ <= transfer->second.offset_ ||
+        (transfer->second.delta_ && response.next_offset_ % BUSTUB_PAGE_SIZE != 0) ||
+        response.next_offset_ < transfer->second.end_offset_ ||
         response.next_offset_ >= transfer->second.snapshot_.payload_size_) {
       snapshot_transfers_.erase(transfer);
       co_return;
@@ -1424,6 +1473,13 @@ auto RaftNode::SendAppend(NodeId peer, std::optional<uint64_t> read_context) -> 
   co_return;
 }
 
+void RaftNode::DeferSnapshotRetry(NodeId peer) {
+  // Only configured replication peers can own an entry. Bound the delay even
+  // with unusual heartbeat settings; retries never retain a snapshot view.
+  const auto backoff = std::clamp<uint64_t>(config_.heartbeat_interval_ms_, 50, 1000);
+  snapshot_retry_deadlines_[peer] = now_ms_ + std::min(backoff, UINT64_MAX - now_ms_);
+}
+
 auto RaftNode::SendSnapshot(NodeId peer, std::optional<uint64_t> acknowledged_offset) -> Operation {
   if (snapshot_store_ == nullptr || !latest_snapshot_.has_value()) {
     throw std::runtime_error("Raft Leader has no published snapshot for a compacted follower");
@@ -1431,14 +1487,25 @@ auto RaftNode::SendSnapshot(NodeId peer, std::optional<uint64_t> acknowledged_of
   auto transfer = snapshot_transfers_.find(peer);
   const auto snapshot = transfer == snapshot_transfers_.end() ? *latest_snapshot_ : transfer->second.snapshot_;
   if (transfer == snapshot_transfers_.end()) {
-    const auto request_id = ++last_request_id_[peer];
-    auto input = co_await Slow([&] { return snapshot_store_->Input(snapshot); });
-    SnapshotTransfer t{snapshot, 0, 0, request_id, std::move(input)};
-    t.offer_ = co_await Slow([&] { return snapshot_store_->OfferDelta(snapshot); });
-    t.offering_ = true;
-    t.offer_id_ = request_id;
-    t.offer_deadline_ = now_ms_ + config_.heartbeat_interval_ms_;
-    transfer = snapshot_transfers_.insert_or_assign(peer, std::move(t)).first;
+    const auto retry = snapshot_retry_deadlines_.find(peer);
+    if (retry != snapshot_retry_deadlines_.end()) {
+      if (now_ms_ < retry->second) co_return;
+      snapshot_retry_deadlines_.erase(retry);
+    }
+    try {
+      const auto request_id = ++last_request_id_[peer];
+      auto input = co_await Slow([&] { return snapshot_store_->Input(snapshot); });
+      SnapshotTransfer t{snapshot, 0, 0, request_id, std::move(input)};
+      t.offer_ = co_await Slow([&] { return snapshot_store_->OfferDelta(snapshot); });
+      t.offering_ = true;
+      t.offer_id_ = request_id;
+      t.offer_deadline_ = now_ms_ + config_.heartbeat_interval_ms_;
+      transfer = snapshot_transfers_.insert_or_assign(peer, std::move(t)).first;
+    } catch (...) {
+      if (!IsTransientStorageBusy(std::current_exception())) throw;
+      DeferSnapshotRetry(peer);
+      co_return;
+    }
   } else if (acknowledged_offset) {
     if (*acknowledged_offset < transfer->second.end_offset_ || *acknowledged_offset >= snapshot.payload_size_)
       throw std::runtime_error("follower acknowledged an invalid Raft snapshot offset");
@@ -1545,7 +1612,12 @@ auto RaftNode::PollSnapshotTasks() -> Operation {
     try {
       t.chunk_ = t.work_->Take();
     } catch (...) {
-      // A failed immutable body read is a storage error, not a codec-capability fallback.
+      if (IsTransientStorageBusy(std::current_exception())) {
+        DeferSnapshotRetry(it->first);
+        it = snapshot_transfers_.erase(it);
+        continue;
+      }
+      // Genuine immutable body read faults still stop the leader.
       FailStop();
       throw;
     }
