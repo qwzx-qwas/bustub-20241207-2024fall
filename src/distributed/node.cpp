@@ -637,7 +637,9 @@ void DistributedNode::ReconcileActiveWrite() {
       if (active->proposal_index_) {
         if (auto result = raft_node_->TakeProposalResult(active->attempt_id_, active->proposal_offset_)) {
           active->attempt_id_ = active->proposal_index_ = 0;
-          if (result->status_ == ProposalEntryStatus::Rejected) {
+          if (result->status_ == ProposalEntryStatus::Unavailable) {
+            FinishWrite(active, ClientResponseStatus::UNAVAILABLE);
+          } else if (result->status_ == ProposalEntryStatus::Rejected) {
             try {
               std::rethrow_exception(result->error_);
             } catch (const SqlRequestError &e) {
@@ -770,7 +772,9 @@ void DistributedNode::ReconcileActiveWrite() {
     }
     if (auto result = raft_node_->TakeProposalResult(active->attempt_id_, active->proposal_offset_)) {
       active->attempt_id_ = active->proposal_index_ = 0;
-      if (result->status_ == ProposalEntryStatus::Rejected) {
+      if (result->status_ == ProposalEntryStatus::Unavailable) {
+        FinishWrite(active, ClientResponseStatus::UNAVAILABLE);
+      } else if (result->status_ == ProposalEntryStatus::Rejected) {
         try {
           std::rethrow_exception(result->error_);
         } catch (const SqlRequestError &e) {

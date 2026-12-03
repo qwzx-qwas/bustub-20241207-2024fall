@@ -398,6 +398,10 @@ auto RaftNode::AppendLogDurably(const std::vector<ReplicatedLogEntry> &entries) 
       return true;
     });
     co_await UpdateLogTip();
+  } catch (const ObjectOwnershipQuotaBusy &) {
+    // ObjectLogStore throws ObjectOwnershipQuotaBusy strictly before any body
+    // append or publication. Leave log authority intact and let the caller back off.
+    throw;
   } catch (...) {
     // A failed durable append may already have changed the on-disk image. The
     // in-memory log cannot be trusted to choose another index until restart.
@@ -418,6 +422,9 @@ auto RaftNode::ReplaceLogSuffixDurably(uint64_t from_index, const std::vector<Re
     });
     co_await UpdateLogTip();
     log_mutating_ = false;
+  } catch (const ObjectOwnershipQuotaBusy &) {
+    log_mutating_ = false;
+    throw;
   } catch (...) {
     FailStop();
     throw;
@@ -535,7 +542,25 @@ auto RaftNode::BecomeLeader() -> Operation {
 
   const auto noop_index = durable_tip_ + 1;
   const std::vector<ReplicatedLogEntry> noop{{1, noop_index, hard_state_.current_term_, EntryType::NOOP, {}}};
-  co_await AppendLogDurably(noop);
+  try {
+    co_await AppendLogDurably(noop);
+  } catch (const ObjectOwnershipQuotaBusy &) {
+    // Pre-commit quota exhaustion before NOOP publication: step down cleanly
+    // while keeping persisted term/vote intact so election can retry after GC.
+    ClearSnapshotQuotaDeferred();
+    role_ = RaftRole::FOLLOWER;
+    leader_id_.reset();
+    leader_barrier_index_ = 0;
+    next_index_.clear();
+    match_index_.clear();
+    last_request_id_.clear();
+    snapshot_transfers_.clear();
+    snapshot_retry_deadlines_.clear();
+    pending_read_indexes_.clear();
+    completed_read_indexes_.clear();
+    ResetElectionDeadline();
+    co_return;
+  }
   match_index_[config_.node_id_] = noop_index;
   next_index_[config_.node_id_] = noop_index + 1;
   leader_barrier_index_ = noop_index;
@@ -708,10 +733,19 @@ auto RaftNode::Handle(NodeId from, const AppendEntriesRequest &request) -> Opera
     const auto from_index = request.entries_[first_new].index_;
     std::vector<ReplicatedLogEntry> suffix(request.entries_.begin() + static_cast<ptrdiff_t>(first_new),
                                            request.entries_.end());
-    if (from_index <= durable_tip_) {
-      co_await ReplaceLogSuffixDurably(from_index, suffix);
-    } else {
-      co_await AppendLogDurably(suffix);
+    try {
+      if (from_index <= durable_tip_) {
+        co_await ReplaceLogSuffixDurably(from_index, suffix);
+      } else {
+        co_await AppendLogDurably(suffix);
+      }
+    } catch (const ObjectOwnershipQuotaBusy &) {
+      // Pre-publish quota busy: never roll back hard_state_ already persisted by
+      // ObserveHigherTerm. Send conflict_index=0 so the Leader keeps next_index_
+      // and retries on the next heartbeat instead of tight ping-ponging.
+      Send(from, AppendEntriesResponse{hard_state_.current_term_, request.request_id_, false, 0, std::nullopt, 0,
+                                       std::nullopt});
+      co_return;
     }
   }
 
@@ -763,6 +797,10 @@ auto RaftNode::Handle(NodeId from, const AppendEntriesResponse &response) -> Ope
     co_return;
   }
   if (response.request_id_ != last_request_id_[from]) {
+    co_return;
+  }
+  if (response.conflict_index_ == 0 && !response.conflict_term_.has_value()) {
+    // Transient follower refusal (e.g. pre-publish log quota busy); retry on next heartbeat.
     co_return;
   }
   uint64_t next = response.conflict_index_;
@@ -1227,7 +1265,14 @@ auto RaftNode::RunProposal(uint64_t attempt_id, std::vector<ReplicatedLogEntry> 
   }
   if (refused || !current) co_return;
   entries.resize(prefix);
-  co_await AppendLogDurably(entries);
+  try {
+    co_await AppendLogDurably(entries);
+  } catch (const ObjectOwnershipQuotaBusy &) {
+    for (size_t n = 0; n < prefix; ++n) {
+      proposal_results_[attempt_id].emplace(n, ProposalEntryResult{ProposalEntryStatus::Unavailable, {}});
+    }
+    co_return;
+  }
   match_index_[config_.node_id_] = entries.back().index_;
   next_index_[config_.node_id_] = entries.back().index_ + 1;
   co_await BroadcastAppend();

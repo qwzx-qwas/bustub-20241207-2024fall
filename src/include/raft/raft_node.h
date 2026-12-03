@@ -60,7 +60,7 @@ struct ProposalAttempt {
   uint64_t attempt_id_;
   uint64_t first_index_;
 };
-enum class ProposalEntryStatus { Rejected, Retryable };
+enum class ProposalEntryStatus { Rejected, Retryable, Unavailable };
 struct ProposalEntryResult {
   ProposalEntryStatus status_;
   std::exception_ptr error_;  // Non-null only for Rejected(SqlRequestError).

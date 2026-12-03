@@ -4199,4 +4199,156 @@ TEST(FinalPerformanceTest, B2SnapshotOfferQuotaBusyKeepsFloorAndRecoversOnSameRe
   node->Stop();
   source.reset();
 }
+
+TEST(FinalPerformanceTest, B4FollowerAppendEntriesQuotaBusyPreservesTermAndRecovers) {
+  RetirementFixture f;
+  f.config.deployment_.raft_.max_owned_objects_ = 6;
+  f.config.deployment_.raft_.segment_bytes_ = 4096;
+  f.config.deployment_.raft_.io_chunk_bytes_ = 4096;
+  auto storage = OpenStorage(f);
+  const auto space = f.config.deployment_.space_;
+  auto objects = RaftObjectStorage::Create(storage, space, f.config.deployment_.raft_);
+  auto log = LogStore::OpenObjects(objects, 0, 0, 0);
+  auto stable = StableStore::OpenObjects(objects);
+  auto snapshots = SnapshotStore::OpenObjects(objects);
+  auto machine = std::make_shared<KvStateMachine>();
+  auto transport = std::make_shared<InMemoryRaftTransport>();
+  SynchronousTestNode node(RaftNodeConfig{1, {1, 2, 3}, 100, 300, 50, "b4-follower"}, transport, std::move(stable),
+                           std::move(log), machine, std::move(snapshots));
+
+  // Exhaust Raft object ownership quota before the first log segment is allocated.
+  std::vector<uint64_t> fillers;
+  while (true) {
+    try {
+      fillers.push_back(RaftObjectStorageTestPeer::Candidate(*objects));
+    } catch (const ObjectOwnershipQuotaBusy &) {
+      break;
+    }
+  }
+  ASSERT_FALSE(fillers.empty());
+
+  // Higher-term AppendEntries: ObserveHigherTerm persists term=5, then Append hits pre-publish QuotaBusy.
+  const ReplicatedLogEntry entry{1, 1, 5, EntryType::KV_COMMAND, KvCommandCodec::Encode({1, KvOperation::PUT, "k", "v"})};
+  node.Receive(2, AppendEntriesRequest{5, 2, 10, 0, 0, {entry}, 0, std::nullopt});
+  EXPECT_EQ(node.Role(), RaftRole::FOLLOWER);
+  EXPECT_EQ(node.CurrentTerm(), 5U);  // Persisted hard_state must NEVER be rolled back!
+  EXPECT_EQ(node.LastLogIndex(), 0U);
+  auto replies = transport->TakeAll();
+  ASSERT_EQ(replies.size(), 1U);
+  ASSERT_TRUE(std::holds_alternative<AppendEntriesResponse>(replies[0].message_));
+  const auto &resp = std::get<AppendEntriesResponse>(replies[0].message_);
+  EXPECT_FALSE(resp.success_);
+  EXPECT_EQ(resp.term_, 5U);
+  EXPECT_EQ(resp.conflict_index_, 0U);
+  EXPECT_FALSE(resp.conflict_term_.has_value());
+
+  // Free fillers via normal Retire + Collect (proves GC/reclaim does not self-deadlock on Candidate quota).
+  for (const auto object : fillers) {
+    RaftObjectStorageTestPeer::Retire(*objects, object);
+  }
+  ASSERT_EQ(CollectRemoved(*objects, fillers.size()), fillers.size());
+
+  // Retry the same AppendEntries -> succeeds cleanly.
+  node.Receive(2, AppendEntriesRequest{5, 2, 11, 0, 0, {entry}, 1, std::nullopt});
+  EXPECT_EQ(node.Role(), RaftRole::FOLLOWER);
+  EXPECT_EQ(node.LastLogIndex(), 1U);
+  EXPECT_EQ(node.PublishedAppliedIndex(), 1U);
+  EXPECT_EQ(machine->Get("k"), std::optional<std::string>{"v"});
+  node.Drain();
+  storage->Close();
+}
+
+TEST(FinalPerformanceTest, B4LeaderNoopAndProposalQuotaBusyBackOffWithoutFailStop) {
+  RetirementFixture f;
+  f.config.deployment_.raft_.max_owned_objects_ = 6;
+  f.config.deployment_.raft_.segment_bytes_ = 4096;
+  f.config.deployment_.raft_.io_chunk_bytes_ = 4096;
+  auto storage = OpenStorage(f);
+  const auto space = f.config.deployment_.space_;
+  auto objects = RaftObjectStorage::Create(storage, space, f.config.deployment_.raft_);
+  auto log = LogStore::OpenObjects(objects, 0, 0, 0);
+  auto stable = StableStore::OpenObjects(objects);
+  auto snapshots = SnapshotStore::OpenObjects(objects);
+  auto machine = std::make_shared<KvStateMachine>();
+  auto transport = std::make_shared<InMemoryRaftTransport>();
+  RaftNodeConfig cfg{1, {1, 2, 3}, 100, 300, 50, "b4-leader", [](uint64_t min, uint64_t) { return min; }};
+  SynchronousTestNode node(std::move(cfg), transport, std::move(stable), std::move(log), machine, std::move(snapshots));
+
+  // Part A: BecomeLeader NOOP hitting pre-commit ObjectOwnershipQuotaBusy steps down cleanly to FOLLOWER.
+  std::vector<uint64_t> fillers;
+  while (true) {
+    try {
+      fillers.push_back(RaftObjectStorageTestPeer::Candidate(*objects));
+    } catch (const ObjectOwnershipQuotaBusy &) {
+      break;
+    }
+  }
+  ASSERT_FALSE(fillers.empty());
+
+  node.Tick(100);  // Starts election term 1.
+  transport->Clear();
+  node.Receive(2, RequestVoteResponse{1, true});
+  EXPECT_EQ(node.Role(), RaftRole::FOLLOWER);  // Stepped down cleanly instead of STOPPED!
+  EXPECT_EQ(node.CurrentTerm(), 1U);
+  EXPECT_EQ(node.LastLogIndex(), 0U);
+
+  // Release 1 filler so NOOP can allocate a log segment, then elect in term 2.
+  RaftObjectStorageTestPeer::Retire(*objects, fillers.back());
+  fillers.pop_back();
+  ASSERT_EQ(CollectRemoved(*objects, 1), 1U);
+
+  node.Tick(300);  // Election term 2.
+  transport->Clear();
+  node.Receive(2, RequestVoteResponse{2, true});
+  ASSERT_EQ(node.Role(), RaftRole::LEADER);
+  ASSERT_EQ(node.LastLogIndex(), 1U);
+  // Commit NOOP so LeaderReady() becomes true.
+  uint64_t noop_req = 0;
+  for (const auto &env : transport->TakeAll()) {
+    if (env.to_ == 2 && std::holds_alternative<AppendEntriesRequest>(env.message_)) {
+      noop_req = std::get<AppendEntriesRequest>(env.message_).request_id_;
+    }
+  }
+  ASSERT_GT(noop_req, 0U);
+  node.Receive(2, AppendEntriesResponse{2, noop_req, true, 1, std::nullopt, 0, std::nullopt});
+  ASSERT_TRUE(node.LeaderReady());
+  transport->Clear();
+
+  // Part B: Fill remaining quota; propose an entry large enough (>4096B segment) to require a new log segment.
+  while (true) {
+    try {
+      fillers.push_back(RaftObjectStorageTestPeer::Candidate(*objects));
+    } catch (const ObjectOwnershipQuotaBusy &) {
+      break;
+    }
+  }
+  auto make_big = [] {
+    return std::vector<ReplicatedLogEntry>{
+        {1, 0, 0, EntryType::KV_COMMAND, KvCommandCodec::Encode({1, KvOperation::PUT, "big", std::string(5000, 'z')})}};
+  };
+  auto big = make_big();
+  const auto attempt = node.ProposeBatch(big);
+  ASSERT_TRUE(attempt);
+  node.AwaitIdle();
+  EXPECT_EQ(node.Role(), RaftRole::LEADER);  // No FailStop!
+  EXPECT_EQ(node.LastLogIndex(), 1U);        // Unpublished!
+  const auto res = node.TakeProposalResult(attempt->attempt_id_, 0);
+  ASSERT_TRUE(res);
+  EXPECT_EQ(res->status_, ProposalEntryStatus::Unavailable);
+  EXPECT_FALSE(res->error_);
+
+  // Free fillers and retry -> commits cleanly.
+  for (const auto object : fillers) {
+    RaftObjectStorageTestPeer::Retire(*objects, object);
+  }
+  ASSERT_EQ(CollectRemoved(*objects, fillers.size()), fillers.size());
+
+  auto big_retry = make_big();
+  const auto retry = node.ProposeBatch(big_retry);
+  ASSERT_TRUE(retry);
+  node.AwaitIdle();
+  EXPECT_EQ(node.LastLogIndex(), 2U);
+  node.Drain();
+  storage->Close();
+}
 }  // namespace bustub
