@@ -417,4 +417,35 @@ TEST(StateManifestTest, RejectsUnsafePathAndCrossCopyMismatch) {
   EXPECT_THROW(StateManifestCodec::Encode(unsafe), std::runtime_error);
 }
 
+TEST(StateManifestTest, DanglingCurrentAndEioFailClosedAsUnrecoverable) {
+  auto base_storage = std::make_shared<PosixDurableStorage>();
+  const auto dir = std::filesystem::temp_directory_path() / ("bustub-manifest-d1-" + std::to_string(getpid()));
+  base_storage->RemoveTree(dir);
+  base_storage->CreateDirectories(dir);
+
+  // 1. Dangling CURRENT with no manifest files -> Unrecoverable (throws), NOT empty nullopt.
+  const std::string dangling = "MANIFEST-00000000000000000001\n";
+  base_storage->WriteFile(dir / "CURRENT", std::vector<std::byte>(reinterpret_cast<const std::byte *>(dangling.data()),
+                                                                  reinterpret_cast<const std::byte *>(dangling.data() + dangling.size())));
+  StateManifestStore dangling_store(dir, base_storage);
+  EXPECT_THROW(static_cast<void>(dangling_store.SelectRecoveryPoint()), std::runtime_error);
+
+  // 2. EIO on manifest read -> rethrows std::system_error (Unreadable), never swallowed.
+  base_storage->RemoveTree(dir);
+  base_storage->CreateDirectories(dir);
+  static_cast<void>(PublishDistinctManifestGenerations(dir, base_storage));
+  class EioStorage : public PosixDurableStorage {
+   public:
+    auto ReadFile(const std::filesystem::path &path, size_t max_size) -> std::vector<std::byte> override {
+      if (path.filename().string().rfind("MANIFEST-", 0) == 0) {
+        throw std::system_error(EIO, std::generic_category(), "injected EIO");
+      }
+      return PosixDurableStorage::ReadFile(path, max_size);
+    }
+  };
+  StateManifestStore eio_store(dir, std::make_shared<EioStorage>());
+  EXPECT_THROW(static_cast<void>(eio_store.SelectRecoveryPoint()), std::system_error);
+  base_storage->RemoveTree(dir);
+}
+
 }  // namespace bustub

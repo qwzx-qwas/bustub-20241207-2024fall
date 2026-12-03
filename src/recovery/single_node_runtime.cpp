@@ -92,6 +92,11 @@ auto SingleNodeCommandRuntime::HasBridgeLog(uint64_t snapshot_index) const -> bo
     static_cast<void>(CommandLog::Open(node_directory_->LogDirectory(), storage_, effective_commit, snapshot_index, 0,
                                        options_.log_options_));
     return true;
+  } catch (const std::system_error &error) {
+    if (IsUnreadableStorageError(error)) {
+      throw;
+    }
+    return false;
   } catch (const std::exception &) {
     return false;
   }

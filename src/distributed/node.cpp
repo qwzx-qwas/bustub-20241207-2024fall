@@ -396,27 +396,48 @@ void DistributedNode::Stop() {
     }
     ~SnapshotDrainingGuard() { machine_.SetSnapshotDraining(false); }
   } snapshot_draining(*state_machine_);
-  try {
-    // Stop Store callbacks first: their accepted pre-Journal work now cancels,
-    // and no new cleanup IO is admitted. GarbageLoop's metadata writeback stays
-    // active to finish admitted foreground work. Then drain Raft, then local B.
-    if (local_storage_) local_storage_->SetStoreMaintenance({});
-    raft_node_->Drain();
-    state_machine_->DrainCheckpoint();
-  } catch (...) {
-    const auto error = std::current_exception();
-    if (!IsExpectedShutdownError(error, stopping_.load(std::memory_order_acquire))) {
-      std::lock_guard lock(mutex_);
+  auto record_stop_error = [&](const char *boundary, const std::exception_ptr &error) {
+    if (!error || IsExpectedShutdownError(error, stopping_.load(std::memory_order_acquire))) {
+      return;
+    }
+    std::lock_guard lock(mutex_);
+    if (!fatal_error_) {
       fatal_error_ = error;
       try {
         std::rethrow_exception(error);
       } catch (const std::exception &e) {
-        RecordFatal("stop_drain", &e);
+        RecordFatal(boundary, &e);
       } catch (...) {
-        RecordFatal("stop_drain", nullptr);
+        RecordFatal(boundary, nullptr);
       }
     }
+  };
+  // Each sub-drain runs independently so one failure cannot skip later cleanup.
+  // Stop Store callbacks first: their accepted pre-Journal work now cancels,
+  // and no new cleanup IO is admitted. GarbageLoop's metadata writeback stays
+  // active to finish admitted foreground work. Then drain Raft, then local B.
+  if (local_storage_) {
+    try {
+      local_storage_->SetStoreMaintenance({});
+    } catch (...) {
+      record_stop_error("stop_store_maintenance", std::current_exception());
+    }
   }
+  try {
+    raft_node_->Drain();
+  } catch (...) {
+    record_stop_error("stop_raft_drain", std::current_exception());
+  }
+  try {
+    state_machine_->DrainCheckpoint();
+  } catch (...) {
+    record_stop_error("stop_checkpoint_drain", std::current_exception());
+  }
+}
+
+auto DistributedNode::HasFatalError() const -> bool {
+  std::lock_guard lock(mutex_);
+  return fatal_error_ != nullptr;
 }
 
 void DistributedNode::TickLoop() {
@@ -449,6 +470,9 @@ void DistributedNode::TickLoop() {
         {
           std::lock_guard fault_lock(read_fault_slot_->mutex_);
           if (read_fault_slot_->error_) std::rethrow_exception(read_fault_slot_->error_);
+        }
+        if (transport_) {
+          if (const auto err = transport_->Error()) std::rethrow_exception(err);
         }
         boundary = "raft_tick_coroutine_observation";
         raft_node_->Tick(logical_now_ms_);

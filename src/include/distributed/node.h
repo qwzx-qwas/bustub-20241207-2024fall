@@ -94,6 +94,7 @@ class DistributedNode {
   auto ClientEndpoint() const -> TcpEndpoint;
   auto RaftEndpoint() const -> TcpEndpoint;
   auto IsRunning() const -> bool { return running_.load(); }
+  auto HasFatalError() const -> bool;
 
  private:
   DistributedNode(DistributedNodeConfig config, std::shared_ptr<DurableStorage> storage);

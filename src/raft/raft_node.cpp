@@ -206,14 +206,27 @@ void RaftNode::Drain() {
     }
   } snapshot_draining(*state_machine_, draining_);
   pending_messages_.clear();
-  while (operation_ || snapshot_build_) {
-    Poll();
-    if (operation_ || snapshot_build_) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  }
-  business_tasks_->Drain();
-  storage_tasks_->Drain();
-  if (snapshot_tasks_) snapshot_tasks_->Drain();
-  state_machine_->DrainCheckpoint();
+  std::exception_ptr first_error;
+  auto run_step = [&](auto &&step) {
+    try {
+      step();
+    } catch (...) {
+      if (!first_error) first_error = std::current_exception();
+    }
+  };
+  run_step([&] {
+    while (operation_ || snapshot_build_) {
+      Poll();
+      if (operation_ || snapshot_build_) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  });
+  run_step([&] { business_tasks_->Drain(); });
+  run_step([&] { storage_tasks_->Drain(); });
+  run_step([&] {
+    if (snapshot_tasks_) snapshot_tasks_->Drain();
+  });
+  run_step([&] { state_machine_->DrainCheckpoint(); });
+  if (first_error) std::rethrow_exception(first_error);
   // The owner has released its accepted request window before draining.
   proposal_results_.clear();
 }
@@ -1649,7 +1662,7 @@ auto RaftNode::PollSnapshotTasks() -> Operation {
       std::shared_ptr<InstallSnapshotRequest> decoded;
       try {
         decoded = task.work_->Take();
-      } catch (const std::exception &) {
+      } catch (const SnapshotProtocolError &) {
         // Cleanup is resumed below, outside the exception handler.
         incoming_delta_.reset();
         Send(task.from_,

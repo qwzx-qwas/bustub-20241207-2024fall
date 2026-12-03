@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -121,7 +122,9 @@ class RaftNode {
   auto LeaderId() const -> std::optional<NodeId> { return leader_id_; }
   auto LastLogIndex() const -> uint64_t { return durable_tip_; }
   auto LastLogTerm() const -> uint64_t { return durable_tip_term_; }
-  auto SnapshotBaseIndex() const -> uint64_t { return durable_base_; }
+  // Never expose a durable log rebase ahead of the published FSM boundary while
+  // InstallSnapshot is suspended between log rebase and prepared->Install().
+  auto SnapshotBaseIndex() const -> uint64_t { return std::min(durable_base_, published_applied_index_); }
   auto Log() const -> const LogStore & { return *log_store_; }
   auto LatestSnapshot() const -> std::optional<RaftSnapshot>;
 

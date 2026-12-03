@@ -82,6 +82,8 @@ auto LogCodec::DecodeOne(const std::byte *data, size_t size) -> LogDecodeResult 
       return {LogDecodeStatus::CORRUPT, std::nullopt, 0, "unsupported replicated log entry"};
     }
     return {LogDecodeStatus::COMPLETE, std::move(entry), FRAME_HEADER_BYTES + body_size, {}};
+  } catch (const std::bad_alloc &) {
+    throw;
   } catch (const std::exception &exception) {
     return {LogDecodeStatus::CORRUPT, std::nullopt, 0, exception.what()};
   }

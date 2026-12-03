@@ -371,4 +371,40 @@ TEST(SnapshotStoreTest, RejectsPayloadBeyondExperimentalFileLimitWithoutAllocati
   storage->RemoveTree(directory);
 }
 
+TEST(SnapshotStoreTest, DecompressRejectsOversizedHeaderAndCorruptLz4AsProtocolErrorAndRecoverRethrowsEio) {
+  // D3: hostile raw_size_ (4 GiB) must throw SnapshotProtocolError BEFORE allocating (never bad_alloc).
+  InstallSnapshotRequest hostile{1, 1, 1, "s", 1, 1, 0, 4096, 0, true, {std::byte{1}, std::byte{2}}};
+  hostile.encoding_ = SnapshotEncoding::Lz4;
+  hostile.raw_size_ = 0xffffffffU;
+  EXPECT_THROW(DecompressSnapshotChunk(&hostile), SnapshotProtocolError);
+
+  InstallSnapshotRequest corrupt{1, 1, 1, "s", 1, 1, 0, 4096, 0, true, {std::byte{0xff}, std::byte{0xff}}};
+  corrupt.encoding_ = SnapshotEncoding::Lz4;
+  corrupt.raw_size_ = 4096;
+  EXPECT_THROW(DecompressSnapshotChunk(&corrupt), SnapshotProtocolError);
+
+  // D1: EIO on latest snapshot read during SnapshotStore::Open must fail closed (never fall back to older gen).
+  auto base = std::make_shared<PosixDurableStorage>();
+  const auto directory =
+      std::filesystem::temp_directory_path() / ("bustub-raft-snapshot-eio-" + std::to_string(getpid()));
+  base->RemoveTree(directory);
+  {
+    auto store = SnapshotStore::Open(directory, base);
+    static_cast<void>(store->Publish(2, 1, {std::byte{2}, std::byte{3}}));
+    static_cast<void>(store->Publish(4, 2, {std::byte{4}, std::byte{5}}));
+  }
+  class EioOnLatest : public PosixDurableStorage {
+   public:
+    auto ReadFileRange(const std::filesystem::path &path, uint64_t offset, size_t max_size)
+        -> std::vector<std::byte> override {
+      if (path.filename() == "SNAPSHOT-00000000000000000002") {
+        throw std::system_error(EIO, std::generic_category(), "injected snapshot EIO");
+      }
+      return PosixDurableStorage::ReadFileRange(path, offset, max_size);
+    }
+  };
+  EXPECT_THROW(SnapshotStore::Open(directory, std::make_shared<EioOnLatest>()), std::system_error);
+  base->RemoveTree(directory);
+}
+
 }  // namespace bustub

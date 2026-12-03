@@ -246,6 +246,8 @@ auto LogStore::DecodeMutation(const std::vector<std::byte> &bytes, size_t offset
       return {DecodeStatus::CORRUPT, std::nullopt, 0};
     }
     return {DecodeStatus::COMPLETE, std::move(mutation), MUTATION_HEADER_BYTES + frame_body_size};
+  } catch (const std::bad_alloc &) {
+    throw;
   } catch (const std::exception &) {
     return {DecodeStatus::CORRUPT, std::nullopt, 0};
   }

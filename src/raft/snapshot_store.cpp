@@ -246,6 +246,10 @@ void SnapshotStore::Recover() {
   if (current_exists) {
     try {
       current = DecodeCurrent(storage_->ReadFile(current_path_, 4096));
+    } catch (const std::system_error &error) {
+      if (IsUnreadableStorageError(error)) {
+        throw;
+      }
     } catch (const std::exception &) {
       // A damaged CURRENT is not authoritative. Fully checksummed immutable
       // generations remain eligible in newest-to-oldest order.
@@ -281,6 +285,10 @@ void SnapshotStore::Recover() {
   if (current.has_value()) {
     try {
       latest_ = read_generation(current->generation_, &*current);
+    } catch (const std::system_error &error) {
+      if (IsUnreadableStorageError(error)) {
+        throw;
+      }
     } catch (const std::exception &) {
       // CURRENT named a damaged generation. It is not retried without the
       // pointer checksum; only an older complete generation may be selected.
@@ -292,6 +300,11 @@ void SnapshotStore::Recover() {
     }
     try {
       latest_ = read_generation(generation, nullptr);
+    } catch (const std::system_error &error) {
+      if (IsUnreadableStorageError(error)) {
+        throw;
+      }
+      continue;
     } catch (const std::exception &) {
       continue;
     }
@@ -301,6 +314,11 @@ void SnapshotStore::Recover() {
       try {
         latest_ = read_generation(generation, nullptr);
         break;
+      } catch (const std::system_error &error) {
+        if (IsUnreadableStorageError(error)) {
+          throw;
+        }
+        continue;
       } catch (const std::exception &) {
         continue;
       }
@@ -320,6 +338,11 @@ void SnapshotStore::Recover() {
     try {
       previous_ = read_generation(generation, nullptr);
       break;
+    } catch (const std::system_error &error) {
+      if (IsUnreadableStorageError(error)) {
+        throw;
+      }
+      continue;
     } catch (const std::exception &) {
       continue;
     }
@@ -399,8 +422,12 @@ auto SnapshotStore::Capture(uint64_t index, uint64_t term, RaftStateMachine &mac
     machine.CreateSnapshotFile(capture);
     return PublishFile(index, term, capture);
   } catch (...) {
-    CancelCapture();
-    throw;
+    const auto primary = std::current_exception();
+    try {
+      CancelCapture();
+    } catch (...) {
+    }
+    std::rethrow_exception(primary);
   }
 }
 
@@ -411,8 +438,12 @@ auto SnapshotStore::Publish(uint64_t last_included_index, uint64_t last_included
   try {
     return PublishFile(last_included_index, last_included_term, capture, retain_previous);
   } catch (...) {
-    CancelCapture();
-    throw;
+    const auto primary = std::current_exception();
+    try {
+      CancelCapture();
+    } catch (...) {
+    }
+    std::rethrow_exception(primary);
   }
 }
 

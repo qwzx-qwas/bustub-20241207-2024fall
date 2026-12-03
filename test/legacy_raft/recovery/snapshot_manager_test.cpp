@@ -412,4 +412,31 @@ TEST(SnapshotManagerTest, LogicalCaptureWaitsForReaderBarrier) {
   storage->RemoveTree(root);
 }
 
+TEST(SnapshotManagerTest, PruneToTwoDoesNotDeleteFilesOnEio) {
+  auto base = std::make_shared<PosixDurableStorage>();
+  const auto root = std::filesystem::temp_directory_path() / ("bustub-snapmgr-eio-" + std::to_string(getpid()));
+  base->RemoveTree(root);
+  auto node_dir = NodeDirectory::Open(root, base);
+  const auto state_dir = node_dir->StateDirectory();
+  base->WriteFile(state_dir / "MANIFEST-00000000000000000001", {std::byte{1}, std::byte{2}});
+  base->WriteFile(state_dir / "MANIFEST-00000000000000000002", {std::byte{3}, std::byte{4}});
+
+  class EioOnManifest : public PosixDurableStorage {
+   public:
+    auto ReadFile(const std::filesystem::path &path, size_t max_size) -> std::vector<std::byte> override {
+      if (path.filename().string().rfind("MANIFEST-", 0) == 0) {
+        throw std::system_error(EIO, std::generic_category(), "injected manifest EIO");
+      }
+      return PosixDurableStorage::ReadFile(path, max_size);
+    }
+  };
+  SnapshotManager manager(node_dir.get(), std::make_shared<EioOnManifest>());
+  EXPECT_THROW(manager.PruneToTwo({}, {}), std::system_error);
+  // Zero files deleted on Unreadable EIO!
+  EXPECT_TRUE(base->Exists(state_dir / "MANIFEST-00000000000000000001"));
+  EXPECT_TRUE(base->Exists(state_dir / "MANIFEST-00000000000000000002"));
+  node_dir.reset();
+  base->RemoveTree(root);
+}
+
 }  // namespace bustub

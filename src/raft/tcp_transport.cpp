@@ -24,6 +24,7 @@
 #include <list>
 #include <stdexcept>
 #include <string>
+#include <system_error>  // NOLINT(build/c++11)
 #include <utility>
 #include <vector>
 
@@ -329,14 +330,35 @@ auto TcpRaftTransport::ListenEndpoint() const -> TcpEndpoint {
   return listen_endpoint_;
 }
 
+auto TcpRaftTransport::Error() const -> std::exception_ptr {
+  std::lock_guard lock(mutex_);
+  return error_;
+}
+
 void TcpRaftTransport::ReceiveLoop() {
   std::list<FramedSocket> connections;
   while (running_) {
     std::vector<pollfd> descriptors{{listen_fd_, POLLIN, 0}};
     for (auto &connection : connections) descriptors.push_back({connection.Fd(), POLLIN, 0});
     const auto status = poll(descriptors.data(), descriptors.size(), 100);
-    if (status < 0 && errno == EINTR) continue;
-    if (status < 0 || !running_) continue;
+    if (status < 0) {
+      const int err = errno;
+      if (err == EINTR) continue;
+      if (!running_) break;
+      if (err == ENOMEM) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        continue;
+      }
+      {
+        std::lock_guard lock(mutex_);
+        if (!error_) {
+          error_ = std::make_exception_ptr(
+              std::system_error(err, std::generic_category(), "TCP Raft transport poll failed"));
+        }
+      }
+      break;
+    }
+    if (!running_) continue;
     size_t position = 1;
     for (auto it = connections.begin(); it != connections.end();) {
       const auto events = descriptors[position++].revents;

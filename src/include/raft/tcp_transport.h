@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <exception>
 #include <functional>
 #include <map>
 #include <memory>
@@ -56,6 +57,7 @@ class TcpRaftTransport : public RaftTransport {
 
   auto ListenEndpoint() const -> TcpEndpoint;
   auto DroppedMessages() const -> uint64_t { return dropped_messages_.load(); }
+  auto Error() const -> std::exception_ptr;
 
  private:
   void ReceiveLoop();
@@ -86,6 +88,7 @@ class TcpRaftTransport : public RaftTransport {
   int listen_fd_{-1};
   std::atomic<bool> running_{false};
   std::atomic<uint64_t> dropped_messages_{0};
+  std::exception_ptr error_;
   std::thread receive_thread_;
 };
 

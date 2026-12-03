@@ -194,6 +194,11 @@ auto StateManifestStore::Validate(const StateManifest &manifest) const -> bool {
     SessionSnapshotCodec::DecodeInto(storage_->ReadFile(session, 64U * 1024U * 1024U), &sessions);
     sessions.ValidateSnapshotBoundary(manifest.last_included_index_, 0);
     return true;
+  } catch (const std::system_error &error) {
+    if (IsUnreadableStorageError(error)) {
+      throw;
+    }
+    return false;
   } catch (const std::exception &) {
     return false;
   }
@@ -225,7 +230,8 @@ auto StateManifestStore::SelectRecoveryPoint(const std::function<bool(uint64_t)>
 
   std::optional<uint64_t> current_generation;
   const auto current_path = state_directory_ / "CURRENT";
-  if (storage_->Exists(current_path)) {
+  const bool current_exists = storage_->Exists(current_path);
+  if (current_exists) {
     try {
       auto current = StringFromBytes(storage_->ReadFile(current_path, 256));
       if (current.empty() || current.back() != '\n') {
@@ -236,6 +242,11 @@ auto StateManifestStore::SelectRecoveryPoint(const std::function<bool(uint64_t)>
       if (!current_generation.has_value() || current != ManifestFileName(*current_generation)) {
         throw std::runtime_error("CURRENT contains an invalid manifest name");
       }
+    } catch (const std::system_error &error) {
+      if (IsUnreadableStorageError(error)) {
+        throw;
+      }
+      current_generation = std::nullopt;
     } catch (const std::exception &) {
       current_generation = std::nullopt;
     }
@@ -255,15 +266,27 @@ auto StateManifestStore::SelectRecoveryPoint(const std::function<bool(uint64_t)>
     });
   }
 
+  bool saw_valid_manifest = false;
   for (const auto &[generation, path] : manifests) {
     try {
       auto manifest = ReadManifest(path);
-      if (Validate(manifest) && (!has_bridge_log || has_bridge_log(manifest.last_included_index_))) {
-        return SelectedRecoveryPoint{std::move(manifest), path};
+      if (Validate(manifest)) {
+        saw_valid_manifest = true;
+        if (!has_bridge_log || has_bridge_log(manifest.last_included_index_)) {
+          return SelectedRecoveryPoint{std::move(manifest), path};
+        }
       }
+    } catch (const std::system_error &error) {
+      if (IsUnreadableStorageError(error)) {
+        throw;
+      }
+      continue;
     } catch (const std::exception &) {
       continue;
     }
+  }
+  if (!saw_valid_manifest && (current_exists || !manifests.empty())) {
+    throw std::runtime_error("no valid state manifest is recoverable");
   }
   return std::nullopt;
 }

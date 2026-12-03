@@ -176,7 +176,7 @@ auto main(int argc, char **argv) -> int {
     node->Start();
     std::cout << "bustub-node started raft=" << node->RaftEndpoint().ToString()
               << " client=" << node->ClientEndpoint().ToString() << std::endl;
-    while (stop_requested == 0) {
+    while (stop_requested == 0 && !node->HasFatalError()) {
       if (performance_diagnostic_pending && node->DumpPerformanceDiagnostic()) {
         performance_diagnostic_pending = false;
       }
@@ -184,11 +184,13 @@ auto main(int argc, char **argv) -> int {
       std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
     // Capture already happened at the runtime transition. Do not depend on Drain
-    // returning before the final export attempt.
+    // returning before the final export attempt. Always run Stop() cleanly
+    // without touching running_ directly, then check final fatal status.
     node->FlushFatalDiagnostic();
     node->DumpPerformanceDiagnostic();
     node->Stop();
-    return 0;
+    node->FlushFatalDiagnostic();
+    return node->HasFatalError() ? 1 : 0;
   } catch (const std::exception &error) {
     std::cerr << "bustub-node: " << error.what() << '\n';
     return 1;

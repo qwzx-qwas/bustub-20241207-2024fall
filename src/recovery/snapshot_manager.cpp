@@ -198,6 +198,11 @@ void SnapshotManager::PruneToTwo(const std::function<bool(uint64_t)> &can_recove
       } else {
         valid.push_back({*generation, std::move(manifest), path});
       }
+    } catch (const std::system_error &error) {
+      if (IsUnreadableStorageError(error)) {
+        throw;
+      }
+      invalid_manifests.emplace_back(*generation, path);
     } catch (const std::exception &) {
       invalid_manifests.emplace_back(*generation, path);
     }

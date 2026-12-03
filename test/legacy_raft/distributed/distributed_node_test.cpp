@@ -50,6 +50,17 @@ class DistributedNodeTestPeer {
     EXPECT_EQ(node.fatal_error_ != nullptr, node.first_fatal_.Recorded());
     return node.fatal_error_ != nullptr;
   }
+  static auto FatalMessage(DistributedNode &node) -> std::string {
+    std::lock_guard lock(node.mutex_);
+    if (!node.fatal_error_) return "none";
+    try {
+      std::rethrow_exception(node.fatal_error_);
+    } catch (const std::exception &e) {
+      return e.what();
+    } catch (...) {
+      return "non-std";
+    }
+  }
   static auto Stopping(DistributedNode &node) -> bool { return node.stopping_.load(std::memory_order_acquire); }
   static auto Claimed(DistributedNode &node, const WriteHandle &write) -> bool {
     std::lock_guard lock(node.mutex_);
@@ -324,7 +335,30 @@ class ThreeNodeInProcessCluster {
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(25));
     }
-    throw std::runtime_error("timed out waiting for all production nodes to Apply");
+    std::string detail = "timed out waiting for all production nodes to Apply index=" + std::to_string(index) + ":";
+    for (NodeId id = 1; id <= 3; id++) {
+      if (nodes_[id - 1] == nullptr) {
+        detail += " node" + std::to_string(id) + "=stopped";
+        continue;
+      }
+      try {
+        const auto r =
+            DistributedClient::Send(client_endpoints_[id - 1], ClientStatusRequestV1{next_status_request_++}, 300);
+        detail += " node" + std::to_string(id) + "(term=" + std::to_string(r.term_) +
+                  ",ready=" + std::to_string(r.leader_ready_ ? 1 : 0) +
+                  ",leader=" + std::to_string(r.leader_id_.value_or(0)) +
+                  ",status=" + std::to_string(static_cast<int>(r.status_)) +
+                  ",commit=" + std::to_string(r.commit_index_) +
+                  ",applied=" + std::to_string(r.last_applied_) +
+                  ",pub=" + std::to_string(r.published_applied_index_) +
+                  ",snap=" + std::to_string(r.snapshot_base_index_) +
+                  ",fatal=" + std::to_string(nodes_[id - 1]->HasFatalError() ? 1 : 0) + ")";
+      } catch (const std::exception &e) {
+        detail += " node" + std::to_string(id) + "(err=" + e.what() +
+                  ",fatal=" + DistributedNodeTestPeer::FatalMessage(*nodes_[id - 1]) + ")";
+      }
+    }
+    throw std::runtime_error(detail);
   }
 
   void AwaitSnapshotBase(NodeId id, uint64_t index) {
@@ -1486,6 +1520,14 @@ TEST(DistributedNodeTest, InternalPrepareFailureNeverBecomesAClientRejection) {
     f.node_->Stop();
     EXPECT_TRUE(DistributedNodeTestPeer::ClaimsEmpty(*f.node_));
   }
+}
+
+TEST(DistributedNodeTest, CleanStopLeavesHasFatalErrorFalse) {
+  PolicyNodeCluster f;
+  EXPECT_FALSE(f.node_->HasFatalError());
+  EXPECT_EQ(f.Send(ClientStatusRequestV1{1}).status_, ClientResponseStatus::OK);
+  f.node_->Stop();
+  EXPECT_FALSE(f.node_->HasFatalError());
 }
 
 }  // namespace bustub

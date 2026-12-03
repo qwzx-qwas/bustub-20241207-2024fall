@@ -4,6 +4,7 @@
 #include <utility>
 
 #include "lz4.h"
+#include "raft/snapshot_store.h"
 
 namespace bustub {
 
@@ -61,14 +62,16 @@ void CompressSnapshotChunk(InstallSnapshotRequest *request, uint64_t session) {
   request->data_ = std::move(encoded);
 }
 void DecompressSnapshotChunk(InstallSnapshotRequest *request) {
+  // Bound uncompressed size BEFORE allocating so a hostile header triggers
+  // SnapshotProtocolError instead of std::bad_alloc.
   if (request->encoding_ != SnapshotEncoding::Lz4 || request->raw_size_ == 0 || request->raw_size_ > 64U * 1024U ||
       request->data_.empty() || request->data_.size() > 64U * 1024U)
-    throw std::runtime_error("invalid compressed snapshot block");
+    throw SnapshotProtocolError("invalid compressed snapshot block");
   std::vector<std::byte> decoded(request->raw_size_);
   const auto written =
       LZ4_decompress_safe(reinterpret_cast<const char *>(request->data_.data()),
                           reinterpret_cast<char *>(decoded.data()), request->data_.size(), decoded.size());
-  if (written != static_cast<int>(request->raw_size_)) throw std::runtime_error("damaged snapshot LZ4 block");
+  if (written != static_cast<int>(request->raw_size_)) throw SnapshotProtocolError("damaged snapshot LZ4 block");
   request->data_ = std::move(decoded);
   request->encoding_ = SnapshotEncoding::Raw;
   request->raw_size_ = 0;

@@ -11,9 +11,18 @@
 #include <cstddef>
 #include <filesystem>
 #include <string>
+#include <system_error>  // NOLINT(build/c++11)
 #include <vector>
 
 namespace bustub {
+
+enum class RecoveryProbeState : uint8_t { Valid, Invalid, Unreadable };
+enum class RecoveryOutcome : uint8_t { Empty, Recovered, Unrecoverable };
+
+/** True for OS/device read faults (EIO, EACCES, EMFILE, etc.), false for ENOENT. */
+inline auto IsUnreadableStorageError(const std::system_error &error) -> bool {
+  return error.code() != std::errc::no_such_file_or_directory;
+}
 
 /** Immutable byte range used to pass large payloads without materializing them in memory. */
 struct DurableFileSlice {

@@ -59,6 +59,10 @@ auto Recover(const std::filesystem::path &raft_directory, const std::shared_ptr<
     } else {
       probe = LogStore::ProbeRecovery(raft_directory / "log", storage, effective_commit, recovery_index, boundary);
     }
+  } catch (const std::system_error &error) {
+    if (IsUnreadableStorageError(error) || !latest_snapshot.has_value() || effective_commit != latest_index) {
+      throw;
+    }
   } catch (...) {
     if (!latest_snapshot.has_value() || effective_commit != latest_index) {
       throw;
