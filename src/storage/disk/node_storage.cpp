@@ -283,16 +283,21 @@ struct NodeStorage::Impl {
   }
   // mutex_ held; object IO only takes its short state lock here.
   void ObserveObjectError() {
-    if (context_ && context_->objects_) {
-      auto error = context_->objects_->io_->Error();
+    if (!context_) return;
+    std::exception_ptr error;
+    if (context_->metadata_) {
+      error = context_->metadata_->RecordedError();
+    }
+    if (!error && context_->objects_) {
+      error = context_->objects_->io_->Error();
       if (!error && context_->objects_->transactions_) {
         error = context_->objects_->transactions_->Error();
       }
-      if (error) {
-        auto view = state_.View();
-        const auto generation = view.phase_ == NodeStoragePhase::Draining ? view.generation_ - 1 : view.generation_;
-        state_.Fail(generation, FailureCondition(error), error);
-      }
+    }
+    if (error) {
+      auto view = state_.View();
+      const auto generation = view.phase_ == NodeStoragePhase::Draining ? view.generation_ - 1 : view.generation_;
+      state_.Fail(generation, FailureCondition(error), error);
     }
   }
   void Outcome(uint64_t generation, const JournalResult &result) {

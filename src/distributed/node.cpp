@@ -314,6 +314,7 @@ void DistributedNode::Start() {
     });
     raft_node_->ClearSnapshotQuotaDeferred();
     snapshot_draining_ = false;
+    read_fault_slot_->stopping_.store(false, std::memory_order_release);
     stopping_.store(false, std::memory_order_release);
     running_ = true;
     tick_thread_ = std::thread([this] { TickLoop(); });
@@ -347,6 +348,7 @@ void DistributedNode::Start() {
 }
 
 void DistributedNode::Stop() {
+  read_fault_slot_->stopping_.store(true, std::memory_order_release);
   stopping_.store(true, std::memory_order_release);
   if (!running_.exchange(false)) {
     return;
@@ -437,6 +439,16 @@ void DistributedNode::TickLoop() {
           const auto state = local_storage_->State();
           if (state.error_) std::rethrow_exception(state.error_);
           if (state.object_error_) std::rethrow_exception(state.object_error_);
+        }
+        if (object_storage_) {
+          if (const auto err = object_storage_->RecordedError()) std::rethrow_exception(err);
+        }
+        if (auto retirer = state_machine_->RetiredWorkspaces()) {
+          if (const auto err = retirer->Error()) std::rethrow_exception(err);
+        }
+        {
+          std::lock_guard fault_lock(read_fault_slot_->mutex_);
+          if (read_fault_slot_->error_) std::rethrow_exception(read_fault_slot_->error_);
         }
         boundary = "raft_tick_coroutine_observation";
         raft_node_->Tick(logical_now_ms_);
@@ -889,9 +901,10 @@ void DistributedNode::MaybeCreateSnapshot() {
     }
     raft_node_->ClearSnapshotQuotaDeferred();
   }
+  const bool export_deferred = raft_node_->SnapshotExportDeferred();
   const auto latest = raft_node_->LatestSnapshot();
   const auto boundary = latest ? latest->last_included_index_ : 0;
-  snapshot_draining_ = !raft_node_->SnapshotCaptured() && raft_node_->LeaderReady() &&
+  snapshot_draining_ = !export_deferred && !raft_node_->SnapshotCaptured() && raft_node_->LeaderReady() &&
                        raft_node_->PublishedAppliedIndex() > boundary &&
                        raft_node_->PublishedAppliedIndex() - boundary >= config_.snapshot_threshold_entries_;
   if (raft_node_->Busy() || raft_node_->SnapshotInProgress()) return;
@@ -906,8 +919,9 @@ void DistributedNode::MaybeCreateSnapshot() {
     if (published == raft_node_->LastLogIndex())
       state_machine_->RequestCheckpoint(published, raft_node_->LastLogTerm());
   }
-  if (writes_.empty() && commit == applied && applied == published && raft_node_->LastLogIndex() == commit &&
-      published > snapshot_index && published - snapshot_index >= config_.snapshot_threshold_entries_) {
+  if (!export_deferred && writes_.empty() && commit == applied && applied == published &&
+      raft_node_->LastLogIndex() == commit && published > snapshot_index &&
+      published - snapshot_index >= config_.snapshot_threshold_entries_) {
     static_cast<void>(raft_node_->CreateSnapshot());
   }
 }
@@ -1122,6 +1136,9 @@ auto DistributedNode::HandleStatus(const ClientStatusRequestV1 &request) -> Clie
       const auto state = storage->State();
       const auto &d = usage.data_;
       const auto &m = usage.metadata_;
+      const size_t retired_pending =
+          state_machine_ && state_machine_->RetiredWorkspaces() ? state_machine_->RetiredWorkspaces()->PendingCount()
+                                                                : 0;
       std::ostringstream json;
       json << "{\"storage_version\":1,\"data_capacity_bytes\":" << d.capacity_bytes_
            << ",\"data_committed_bytes\":" << d.committed_bytes_ << ",\"data_reserved_bytes\":" << d.reserved_bytes_
@@ -1131,6 +1148,7 @@ auto DistributedNode::HandleStatus(const ClientStatusRequestV1 &request) -> Clie
            << ",\"scrub_data_bytes\":" << state.integrity_.data_bytes_
            << ",\"scrub_journal_bytes\":" << state.integrity_.journal_bytes_
            << ",\"scrub_passes\":" << state.integrity_.passes_ << ",\"scrub_yielded\":" << state.integrity_.yielded_
+           << ",\"retired_workspaces_pending\":" << retired_pending
            << "}";
       response.payload_ = ErrorPayload(json.str());
     } catch (const std::exception &e) {
@@ -1329,8 +1347,19 @@ auto DistributedNode::StepRead(const ClientReadRequestV1 &request, RequestState 
   if (raft_node_->PublishedAppliedIndex() >= index && !state.read_) {
     state.read_ = raft_node_->BusinessTasks().Submit(
         request.sql_.size() + ClientQueryResultCodec::MAX_RESULT_BYTES, false,
-        [owner = state_machine_, sql = request.sql_, index] {
-          return owner->ExecuteReadSql(sql, index);
+        [owner = state_machine_, fault_slot = read_fault_slot_, sql = request.sql_, index] {
+          try {
+            return owner->ExecuteReadSql(sql, index);
+          } catch (const SqlRequestError &) {
+            throw;
+          } catch (...) {
+            const auto err = std::current_exception();
+            if (!IsNonFatalStorageOutcome(err, fault_slot->stopping_.load(std::memory_order_acquire))) {
+              std::lock_guard lock(fault_slot->mutex_);
+              if (!fault_slot->error_) fault_slot->error_ = err;
+            }
+            throw;
+          }
         });
   }
   if (state.read_ && state.read_->Ready()) {

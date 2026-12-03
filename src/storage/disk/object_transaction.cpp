@@ -15,6 +15,7 @@
 #include <utility>
 
 #include "object_transaction_internal.h"  // NOLINT(build/include_subdir): private sibling component.
+#include "storage/disk/storage_error_policy.h"
 
 namespace bustub {
 namespace {
@@ -57,6 +58,29 @@ auto IsSpaceUnavailable(const std::exception_ptr &error) -> bool {
     return e.Code() == MetadataErrorCode::ResourceUnavailable && e.IsTransientSpace();
   } catch (...) {
     return false;
+  }
+}
+auto ShouldLatchPipelineError(const std::exception_ptr &error, bool stopping) -> bool {
+  if (!error) return false;
+  if (IsTransientStorageBusy(error) || IsTransientSpaceError(error) || IsExpectedShutdownError(error, stopping)) {
+    return false;
+  }
+  try {
+    std::rethrow_exception(error);
+  } catch (const AllocationError &e) {
+    return !(e.Code() == AllocationErrorCode::NoSpace || e.Code() == AllocationErrorCode::Busy ||
+             e.Code() == AllocationErrorCode::ResourceUnavailable || e.IsLayoutRejected());
+  } catch (const MetadataError &e) {
+    return !(e.Code() == MetadataErrorCode::Conflict || e.Code() == MetadataErrorCode::ResourceUnavailable);
+  } catch (const ObjectMappingError &e) {
+    return !(e.Code() == ObjectMappingErrorCode::NotFound || e.Code() == ObjectMappingErrorCode::AlreadyExists ||
+             e.Code() == ObjectMappingErrorCode::ResourceUnavailable);
+  } catch (const std::invalid_argument &) {
+    return false;
+  } catch (const std::out_of_range &) {
+    return false;
+  } catch (...) {
+    return true;
   }
 }
 }  // namespace
@@ -577,6 +601,10 @@ struct ObjectTransactionPipeline::Impl {
                                              : (IsSpaceUnavailable(failure)
                                                     ? ObjectTransactionDisposition::SpaceUnavailable
                                                     : ObjectTransactionDisposition::Failed);
+          if (disposition == ObjectTransactionDisposition::Failed &&
+              ShouldLatchPipelineError(failure, closing || task.cancelled_.load())) {
+            RecordError(failure);
+          }
           Fail(task, failure, disposition);
         }
       }
@@ -711,6 +739,14 @@ struct ObjectTransactionPipeline::Impl {
             disposition = IsSpaceUnavailable(result.error_) ? ObjectTransactionDisposition::SpaceUnavailable
                                                             : ObjectTransactionDisposition::Failed;
           }
+          bool stopping = task->cancelled_.load();
+          if (!stopping) {
+            std::lock_guard<std::mutex> lock(state_->mutex_);
+            stopping = !state_->accepting_;
+          }
+          if (disposition == ObjectTransactionDisposition::Failed && ShouldLatchPipelineError(result.error_, stopping)) {
+            RecordError(result.error_);
+          }
         }
         // The allocator retains uncertainty internally. A successful reservation
         // no longer needs its temporary ticket; result observers hold no IO slots.
@@ -740,26 +776,36 @@ struct ObjectTransactionPipeline::Impl {
       state_->changed_.notify_all();
     }
   }
-  void StoreRound() {
+  auto StoreRound() -> bool {
     std::function<void()> step;
     {
       std::lock_guard lock(store_mutex_);
       step = store_step_;
-      if (!step) return;
+      if (!step) return false;
       store_running_ = true;
     }
+    bool space_backoff = false;
     try {
       step();  // One bounded Store visit. Never hold registration/state locks across IO.
-    } catch (const MetadataCommitBusy &) {
-      // Not admitted / explicitly not committed: durable owner remains discoverable.
     } catch (...) {
-      RecordError(std::current_exception());
+      const auto err = std::current_exception();
+      bool stopping = false;
+      {
+        std::lock_guard lock(state_->mutex_);
+        stopping = !state_->accepting_;
+      }
+      if (IsTransientSpaceError(err)) {
+        space_backoff = true;
+      } else if (!IsTransientStorageBusy(err) && !IsExpectedShutdownError(err, stopping)) {
+        RecordError(err);
+      }
     }
     {
       std::lock_guard lock(store_mutex_);
       store_running_ = false;
       store_idle_.notify_all();
     }
+    return space_backoff;
   }
   // F22 execution role. The persisted retirement directory remains the work
   // authority. One candidate per round bounds competition for B; cursor progress
@@ -828,6 +874,9 @@ struct ObjectTransactionPipeline::Impl {
     ObjectGCPage page{cursor, {}};
     size_t next = 0, group_end = 0;
     ObjectReclaimCursor reclaim;
+    std::chrono::steady_clock::time_point metadata_retry_after{};
+    std::chrono::steady_clock::time_point store_retry_after{};
+    const auto cooldown = std::max(options_.gc_interval_, std::chrono::milliseconds(10));
     for (;;) {
       {
         std::unique_lock<std::mutex> lock(state_->mutex_);
@@ -837,23 +886,45 @@ struct ObjectTransactionPipeline::Impl {
         if (!state_->accepting_ || state_->error_) return;
         state_->store_requested_ = false;
       }
-      if (options_.metadata_writeback_pages_ != 0) {
+      const auto now = std::chrono::steady_clock::now();
+      if (options_.metadata_writeback_pages_ != 0 && now >= metadata_retry_after) {
         const bool checkpoint = options_.metadata_checkpoint_rounds_ != 0 &&
                                 ++metadata_rounds >= options_.metadata_checkpoint_rounds_;
         try {
           ObjectMappingAccess::MaintainMetadata(mapping_, options_.metadata_writeback_pages_, checkpoint);
           if (checkpoint) metadata_rounds = 0;
-        } catch (const MetadataCommitBusy &) {
-          // Keep the checkpoint due. Optional work still gets a bounded turn.
-          reclaim = {};
-          group_end = next;
+          metadata_retry_after = {};
         } catch (...) {
-          RecordError(std::current_exception());
-          return;
+          const auto err = std::current_exception();
+          bool stopping = false;
+          {
+            std::lock_guard lock(state_->mutex_);
+            stopping = !state_->accepting_;
+          }
+          if (IsTransientStorageBusy(err)) {
+            // Keep the checkpoint due. Optional work still gets a bounded turn.
+            reclaim = {};
+            group_end = next;
+          } else if (IsTransientSpaceError(err)) {
+            reclaim = {};
+            group_end = next;
+            metadata_retry_after = std::chrono::steady_clock::now() + cooldown;
+          } else if (IsExpectedShutdownError(err, stopping)) {
+            return;
+          } else {
+            RecordError(err);
+            return;
+          }
         }
       }
       ScrubRound();  // Optional work uses ordinary credits, never ProgressWork reserves.
-      StoreRound();
+      if (std::chrono::steady_clock::now() >= store_retry_after) {
+        if (StoreRound()) {
+          store_retry_after = std::chrono::steady_clock::now() + cooldown;
+        } else {
+          store_retry_after = {};
+        }
+      }
       {
         std::lock_guard lock(state_->mutex_);
         if (!state_->accepting_ || state_->error_) return;

@@ -106,6 +106,7 @@ class WorkspaceRetirer {
   ObjectPageOptions options_;
   std::mutex mutex_;
   std::set<uint64_t> pending_;
+  uint64_t cursor_{0};
   std::atomic<bool> cancelled_{false};
   bool collecting_{false};
   std::exception_ptr error_;
@@ -183,7 +184,8 @@ class BusTubRaftStateMachine : public RaftStateMachine {
   void OpenLocalCheckpoint();
   void BuildLocalCheckpoint(uint64_t index, uint64_t term);
   auto CaptureCheckpoint(uint64_t index, uint64_t term, bool exact) -> std::shared_ptr<CapturedCheckpoint>;
-  auto BuildCheckpoint(CapturedCheckpoint &captured, bool raft_snapshot) -> std::shared_ptr<ObjectPageStorage>;
+  auto BuildCheckpoint(CapturedCheckpoint &captured, bool raft_snapshot, bool *published_root = nullptr)
+      -> std::shared_ptr<ObjectPageStorage>;
   auto WriteCapturedSnapshot(CapturedCheckpoint &captured, NodeStorage &storage, const ObjectKey &destination,
                              uint64_t limit) -> SharedSnapshotResult;
   auto BuildSnapshotState(const SnapshotInput &payload, uint64_t index, const std::filesystem::path &directory)

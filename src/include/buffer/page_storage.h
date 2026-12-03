@@ -123,8 +123,6 @@ class ObjectPageStorage : public PageStorage {
   auto SupportsRetirement() const -> bool override { return true; }
   void RetirePage(page_id_t page, page_id_t link, const std::array<char, BUSTUB_PAGE_SIZE> &replacement) override;
   void ReclaimRetiredPages() override;
-  /** Explicitly retire an abandoned working space after guards/calls drain. */
-  void Retire();
 
  private:
   struct Impl;

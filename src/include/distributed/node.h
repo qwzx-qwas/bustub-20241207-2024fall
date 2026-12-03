@@ -211,6 +211,12 @@ class DistributedNode {
   std::atomic<bool> work_ready_{false};
   int client_listen_fd_{-1};
   TcpEndpoint bound_client_endpoint_;
+  struct ReadFaultSlot {
+    std::mutex mutex_;
+    std::exception_ptr error_;
+    std::atomic<bool> stopping_{false};
+  };
+  std::shared_ptr<ReadFaultSlot> read_fault_slot_{std::make_shared<ReadFaultSlot>()};
   std::atomic<bool> running_{false};
   std::atomic<bool> stopping_{false};
   std::thread tick_thread_;

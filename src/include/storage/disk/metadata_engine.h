@@ -213,6 +213,8 @@ class MetadataEngine {
    * Close drains an admitted checkpoint. max_pages must be positive.
    */
   auto Checkpoint(size_t max_pages) -> MetadataCheckpointResult;
+  /** First latched real storage/corruption error observed by metadata IO or cold reads. */
+  auto RecordedError() const -> std::exception_ptr;
   void Close();
 
  private:

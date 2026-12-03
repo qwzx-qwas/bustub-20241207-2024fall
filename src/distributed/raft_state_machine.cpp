@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "distributed/raft_state_machine.h"
+#include "storage/disk/storage_error_policy.h"
 
 #include <algorithm>
 #include <array>
@@ -131,20 +132,34 @@ void WorkspaceRetirer::Collect(size_t budget, const std::atomic<bool> *cancelled
     collecting_ = true;
   }
   try {
-    while (budget-- != 0 && !cancelled_.load() && !cancelled->load()) {
-      uint64_t space;
+    size_t stalled_consecutive = 0;
+    while (budget != 0 && !cancelled_.load() && !cancelled->load()) {
+      uint64_t space = 0;
+      size_t queue_size = 0;
       {
         std::lock_guard lock(mutex_);
-        if (pending_.empty()) break;
-        space = *pending_.begin();
+        queue_size = pending_.size();
+        if (queue_size == 0 || stalled_consecutive >= queue_size) break;
+        auto it = pending_.upper_bound(cursor_);
+        if (it == pending_.end()) it = pending_.begin();
+        space = *it;
       }
+      --budget;
       const auto result = ObjectPageStorage::RetireStep(*storage, space, options_, cancelled);
       if (result == ObjectPageStorage::RetireResult::Completed ||
           result == ObjectPageStorage::RetireResult::ProtectedRoot) {
         std::lock_guard lock(mutex_);
         pending_.erase(space);
-      } else if (result != ObjectPageStorage::RetireResult::Progressed) {
-        break;
+        cursor_ = space;
+        stalled_consecutive = 0;
+      } else if (result == ObjectPageStorage::RetireResult::Progressed) {
+        stalled_consecutive = 0;
+      } else {
+        // SpaceUnavailable or Yielded: advance cursor so a blocked head cannot starve
+        // reclaimable tail workspaces, while consuming budget and bounding full scans.
+        std::lock_guard lock(mutex_);
+        cursor_ = space;
+        ++stalled_consecutive;
       }
     }
   } catch (...) {
@@ -194,6 +209,9 @@ struct BusTubRaftStateMachine::CheckpointWorker {
   std::condition_variable changed_;
   bool stop_{false}, busy_{false};
   uint64_t index_{0}, term_{0}, published_{0};
+  std::optional<uint64_t> blocked_free_epoch_;
+  std::chrono::milliseconds space_backoff_{25};
+  std::chrono::steady_clock::time_point retry_after_{};
   std::exception_ptr error_;
   std::thread thread_;
   explicit CheckpointWorker(BusTubRaftStateMachine *owner, uint64_t published) : published_(published) {
@@ -205,16 +223,35 @@ struct BusTubRaftStateMachine::CheckpointWorker {
         const auto index = index_, term = term_;
         lock.unlock();
         std::exception_ptr error;
+        bool transient_space = false;
         try {
           owner->BuildLocalCheckpoint(index, term);
         } catch (const ObjectRetryCancelled &) {
           // The unpublished candidate stays in the durable workspace registry.
           owner->checkpoint_progress_.Store(SnapshotPhase::None, 0);
         } catch (...) {
-          error = std::current_exception();
+          const auto caught = std::current_exception();
+          if (IsTransientSpaceError(caught)) {
+            transient_space = true;
+            owner->checkpoint_progress_.Store(SnapshotPhase::None, 0);
+          } else {
+            error = caught;
+          }
         }
         lock.lock();
-        error_ = error;
+        if (transient_space) {
+          retry_after_ = std::chrono::steady_clock::now() + space_backoff_;
+          space_backoff_ = std::min(space_backoff_ * 2, std::chrono::milliseconds(500));
+          if (owner->page_deployment_ && owner->page_deployment_->storage_) {
+            blocked_free_epoch_ = owner->page_deployment_->storage_->DataFreeEpoch();
+          }
+        } else if (!error) {
+          blocked_free_epoch_.reset();
+          space_backoff_ = std::chrono::milliseconds(25);
+          retry_after_ = {};
+        } else {
+          error_ = error;
+        }
         busy_ = false;
         changed_.notify_all();
       }
@@ -349,6 +386,18 @@ auto BusTubRaftStateMachine::RequestCheckpoint(uint64_t index, uint64_t term) ->
   std::lock_guard lock(checkpoint_->mutex_);
   if (checkpoint_->error_) std::rethrow_exception(checkpoint_->error_);
   if (checkpoint_->busy_ || index <= checkpoint_->published_) return false;
+  if (checkpoint_->blocked_free_epoch_) {
+    const bool freed = page_deployment_ && page_deployment_->storage_ &&
+                       page_deployment_->storage_->DataFreeEpoch() != *checkpoint_->blocked_free_epoch_;
+    if (!freed && std::chrono::steady_clock::now() < checkpoint_->retry_after_) {
+      return false;
+    }
+    if (freed) {
+      checkpoint_->blocked_free_epoch_.reset();
+      checkpoint_->space_backoff_ = std::chrono::milliseconds(25);
+      checkpoint_->retry_after_ = {};
+    }
+  }
   checkpoint_->index_ = index;
   checkpoint_->term_ = term;
   checkpoint_->busy_ = true;
@@ -433,12 +482,16 @@ void BusTubRaftStateMachine::BuildLocalCheckpoint(uint64_t requested_index, uint
   }
   state->buffer_pool_manager_->FlushDirtyPages(state->object_pages_->MaxBatchPages(), &snapshot_cancelled_);
   auto captured = CaptureCheckpoint(requested_index, requested_term, false);
-  auto candidate = BuildCheckpoint(*captured, false);
-  // A newer installed state/checkpoint may have superseded this local candidate.
-  const auto current = RetrySnapshotRead(*page_deployment_->storage_, snapshot_cancelled_, [&] {
-    return CheckpointSpace(*page_deployment_->storage_, page_deployment_->pages_.registry_);
-  });
-  if (current != candidate->Space()) workspace_retirer_->Enqueue(candidate->Space());
+  bool published_root = false;
+  auto candidate = BuildCheckpoint(*captured, false, &published_root);
+  struct NonRootCandidateGuard {
+    std::shared_ptr<WorkspaceRetirer> retirer_;
+    uint64_t space_;
+    bool armed_;
+    ~NonRootCandidateGuard() {
+      if (armed_ && retirer_) retirer_->Enqueue(space_);
+    }
+  } retire_guard{workspace_retirer_, candidate->Space(), !published_root};
   checkpoint_progress_.Store(SnapshotPhase::None, 0);
 }
 auto BusTubRaftStateMachine::CaptureCheckpoint(uint64_t requested_index, uint64_t requested_term, bool exact)
@@ -479,8 +532,9 @@ auto BusTubRaftStateMachine::CaptureCheckpoint(uint64_t requested_index, uint64_
   }
   return result;
 }
-auto BusTubRaftStateMachine::BuildCheckpoint(CapturedCheckpoint &captured, bool raft_snapshot)
+auto BusTubRaftStateMachine::BuildCheckpoint(CapturedCheckpoint &captured, bool raft_snapshot, bool *published_root)
     -> std::shared_ptr<ObjectPageStorage> {
+  if (published_root) *published_root = false;
   auto &record = captured.record_;
   auto &pages = captured.pages_;
   auto &capture = captured.capture_;
@@ -552,6 +606,7 @@ auto BusTubRaftStateMachine::BuildCheckpoint(CapturedCheckpoint &captured, bool 
         root.PutU64(candidate->Space());
         tx = {{}, {{deployment.pages_.registry_, 0, root.Take()}}};
         SubmitCheckpoint(*deployment.storage_, tx, &snapshot_cancelled_, &outcome);
+        if (published_root) *published_root = true;
         previous = existing_root;
         std::lock_guard lock(checkpoint_->mutex_);
         checkpoint_->published_ = record.point_.index_;
@@ -559,6 +614,7 @@ auto BusTubRaftStateMachine::BuildCheckpoint(CapturedCheckpoint &captured, bool 
     }
     if (previous != 0) workspace_retirer_->Enqueue(previous);
   } catch (...) {
+    if (outcome != CheckpointSubmitOutcome::NotCommitted && published_root) *published_root = true;
     if (outcome == CheckpointSubmitOutcome::NotCommitted) workspace_retirer_->Enqueue(candidate->Space());
     throw;
   }
@@ -587,8 +643,17 @@ auto BusTubRaftStateMachine::WriteCapturedSnapshot(CapturedCheckpoint &captured,
                                                    const ObjectKey &destination, uint64_t limit) -> SharedSnapshotResult {
   std::lock_guard checkpoint_lock(checkpoint_build_mutex_);
   const auto &options = page_deployment_->pages_;
-  auto frozen = BuildCheckpoint(captured, true);
+  bool published_root = false;
+  auto frozen = BuildCheckpoint(captured, true, &published_root);
   const auto space = frozen->Space();
+  struct NonRootCandidateGuard {
+    std::shared_ptr<WorkspaceRetirer> retirer_;
+    uint64_t space_;
+    bool armed_;
+    ~NonRootCandidateGuard() {
+      if (armed_ && retirer_) retirer_->Enqueue(space_);
+    }
+  } retire_guard{workspace_retirer_, space, !published_root};
   const auto &record = captured.record_;
   const auto index = record.point_.index_;
   const auto highwater = frozen->SealedPageCount();
@@ -691,8 +756,7 @@ auto BusTubRaftStateMachine::WriteCapturedSnapshot(CapturedCheckpoint &captured,
                                     header_size + i * BUSTUB_PAGE_SIZE, &snapshot_cancelled_);
     i = end;
   }
-  if (RetrySnapshotRead(storage, snapshot_cancelled_, [&] { return CheckpointSpace(storage, options.registry_); }) != space)
-    workspace_retirer_->Enqueue(frozen->Space());
+  // NonRootCandidateGuard enqueues non-root workspaces on normal or exception exit.
   // Raft snapshot publication happens in RaftNode::FinishSnapshotCapture().
   raft_snapshot_progress_.Store(SnapshotPhase::ExportDone, index);
   return SharedSnapshotResult{size, Crc32cCombine(Crc32c(bytes), crc, uint64_t{pages.size()} * BUSTUB_PAGE_SIZE)};

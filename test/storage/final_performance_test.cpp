@@ -4351,4 +4351,80 @@ TEST(FinalPerformanceTest, B4LeaderNoopAndProposalQuotaBusyBackOffWithoutFailSto
   node.Drain();
   storage->Close();
 }
+
+TEST(FinalPerformanceTest, C1AndC2GarbageLoopTransientSpaceBacksOffWithoutLatchingAndRealFaultLatches) {
+  RetirementFixture f;
+  f.config.deployment_.storage_.transactions_->gc_interval_ = std::chrono::milliseconds(15);
+  auto storage = OpenStorage(f);
+
+  std::atomic<int> calls{0};
+  std::atomic<bool> throw_real_fault{false};
+  storage->SetStoreMaintenance([&] {
+    const int n = calls.fetch_add(1);
+    if (throw_real_fault.load()) {
+      throw std::runtime_error("simulated real store maintenance fault");
+    }
+    if (n < 3) {
+      throw MetadataError(MetadataErrorCode::ResourceUnavailable, "transient space pressure", true);
+    }
+  });
+
+  ASSERT_TRUE(AwaitRetirement([&] { return calls.load() >= 4; }));
+  const auto healthy = storage->State();
+  EXPECT_FALSE(healthy.error_);
+  EXPECT_FALSE(healthy.object_error_);
+
+  // Now inject a genuine non-transient maintenance fault -> must latch into NodeStorage::State().
+  throw_real_fault.store(true);
+  ASSERT_TRUE(AwaitRetirement([&] {
+    const auto st = storage->State();
+    return st.error_ != nullptr || st.object_error_ != nullptr;
+  }));
+  storage->SetStoreMaintenance({});
+  storage->Close();
+}
+
+TEST(FinalPerformanceTest, C4WorkspaceRetirerRoundRobinAndStatusExposesPendingCount) {
+  RetirementFixture f;
+  f.config.deployment_.storage_.transactions_->gc_interval_ = std::chrono::milliseconds(5);
+  {
+    auto storage = OpenStorage(f);
+    RaftObjectStorage::Create(storage, f.config.deployment_.space_, f.config.deployment_.raft_);
+    storage->Close();
+  }
+  auto node = DistributedNode::Open(RetirementNodeConfig(f));
+  auto storage = DistributedNodeTestPeer::Storage(*node);
+  node->Start();
+  storage->SetStoreMaintenance({});
+
+  auto retirer = DistributedNodeTestPeer::StateMachine(*node).RetiredWorkspaces();
+  ASSERT_NE(retirer, nullptr);
+
+  // Create two fresh abandoned object spaces; enqueue both and verify round-robin Collect drains them cleanly.
+  const auto s1 = storage->CreateObjectSpace(storage->Objects());
+  Durable(s1.result_);
+  const auto s2 = storage->CreateObjectSpace(storage->Objects());
+  Durable(s2.result_);
+  const ObjectKey reg{f.config.deployment_.space_, 5};
+  for (uint64_t sp : {*s1.space_, *s2.space_}) {
+    ObjectTransaction reg_tx{{}, {{reg, sp, std::vector<std::byte>{std::byte{1}}}}};
+    auto sub = storage->SubmitObjects(reg_tx);
+    ASSERT_TRUE(sub.ticket_);
+    sub.ticket_->Wait();
+    ASSERT_EQ(sub.ticket_->Result().outcome_, JournalOutcome::Durable);
+    retirer->Enqueue(sp);
+  }
+  EXPECT_GE(retirer->PendingCount(), 2U);
+
+  const auto status_resp = node->HandleRequest(ClientStatusRequestV1{1, true});
+  ASSERT_EQ(status_resp.status_, ClientResponseStatus::OK);
+  const std::string json(reinterpret_cast<const char *>(status_resp.payload_.data()), status_resp.payload_.size());
+  EXPECT_NE(json.find("\"retired_workspaces_pending\":"), std::string::npos);
+
+  retirer->Collect(32);
+  EXPECT_EQ(retirer->PendingCount(), 0U);
+  EXPECT_FALSE(retirer->Error());
+  EXPECT_FALSE(DistributedNodeTestPeer::FatalError(*node));
+  node->Stop();
+}
 }  // namespace bustub

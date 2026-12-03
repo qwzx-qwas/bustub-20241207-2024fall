@@ -57,6 +57,7 @@ class RaftObjectStorage {
   void LeaveDraining();
   auto IsDraining() const noexcept -> bool { return draining_flag_.load(); }
   auto DrainingFlag() const noexcept -> const std::atomic<bool> * { return &draining_flag_; }
+  auto RecordedError() const -> std::exception_ptr;
 
  private:
   friend class RaftObjectStorageTestPeer;
@@ -91,7 +92,6 @@ class RaftObjectStorage {
   auto Read(uint64_t object, uint64_t offset, size_t size) -> std::vector<std::byte>;
   void AttachLog(const std::shared_ptr<ObjectLogStore> &log);
   auto DeferredCount() const -> size_t;
-  auto RecordedError() const -> std::exception_ptr;
   std::shared_ptr<NodeStorage> storage_;
   uint64_t space_;
   RaftObjectOptions options_;

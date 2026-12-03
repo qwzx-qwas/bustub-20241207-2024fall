@@ -1,4 +1,5 @@
 #include "storage/disk/metadata_engine.h"
+#include "storage/disk/storage_error_policy.h"
 
 #include <algorithm>
 #include <array>
@@ -173,10 +174,34 @@ class MetadataCache {
   std::mutex mutex_;
   std::condition_variable changed_;
   bool closed_{false};
+  std::exception_ptr error_;
   size_t calls_{0}, frame_cursor_{0};
   uint64_t loads_{0}, evictions_{0};
   std::array<uint64_t, 3> pressure_events_{};
   page_id_t head_{INVALID_PAGE_ID}, tail_{INVALID_PAGE_ID};
+ public:
+  void LatchError(const std::exception_ptr &error) {
+    if (!error) return;
+    std::lock_guard lock(mutex_);
+    if (error_ || IsTransientStorageBusy(error) || IsTransientSpaceError(error) ||
+        IsExpectedShutdownError(error, closed_)) {
+      return;
+    }
+    try {
+      std::rethrow_exception(error);
+    } catch (const MetadataError &e) {
+      if (e.Code() == MetadataErrorCode::Conflict || e.Code() == MetadataErrorCode::ResourceUnavailable ||
+          (closed_ && e.Code() == MetadataErrorCode::NotReady)) {
+        return;
+      }
+    } catch (...) {
+    }
+    error_ = error;
+  }
+  auto RecordedError() -> std::exception_ptr {
+    std::lock_guard lock(mutex_);
+    return error_;
+  }
 };
 }  // namespace
 
@@ -1035,24 +1060,29 @@ auto MetadataCache::LoadLocked(const std::shared_ptr<PageState> &page, ImageUse 
     Require(page->reloadable_, "metadata version has no recoverable body");
   }
   auto image = NewImage(use);
-  auto preparation = PrepareMetadataPages(backend_, executor_, {{page->id_, IOOperation::Read}}, false);
-  auto &batch = *preparation.batch_;
-  CheckMetadataAdmission(executor_.TrySubmit(batch));
-  batch.Wait();
-  const auto &op = batch.Result().operations_.front();
-  if (op.error_) std::rethrow_exception(op.error_);
-  Require(op.outcome_ == IOOutcome::Succeeded, "metadata body load incomplete");
-  auto bytes = reinterpret_cast<const std::byte *>(batch.Buffer(0));
-  auto stamp = CheckDiskPage(bytes, page->id_, page->lsn_);
-  Require(stamp.generation_ == page->generation_ && stamp.lsn_ == page->lsn_ && stamp.kind_ == page->kind_,
-          "metadata body load found a different version");
-  PageBody body{};
-  std::copy(bytes, bytes + BODY, body.begin());
-  image->kind_ = stamp.kind_;
-  image->generation_ = stamp.generation_;
-  DecodeBody(body, max_value_, image.get());
-  image->lsn_ = stamp.lsn_;
-  std::memcpy(image->data_.data() + BODY, bytes + BODY, TRAILER);
+  try {
+    auto preparation = PrepareMetadataPages(backend_, executor_, {{page->id_, IOOperation::Read}}, false);
+    auto &batch = *preparation.batch_;
+    CheckMetadataAdmission(executor_.TrySubmit(batch));
+    batch.Wait();
+    const auto &op = batch.Result().operations_.front();
+    if (op.error_) std::rethrow_exception(op.error_);
+    Require(op.outcome_ == IOOutcome::Succeeded, "metadata body load incomplete");
+    auto bytes = reinterpret_cast<const std::byte *>(batch.Buffer(0));
+    auto stamp = CheckDiskPage(bytes, page->id_, page->lsn_);
+    Require(stamp.generation_ == page->generation_ && stamp.lsn_ == page->lsn_ && stamp.kind_ == page->kind_,
+            "metadata body load found a different version");
+    PageBody body{};
+    std::copy(bytes, bytes + BODY, body.begin());
+    image->kind_ = stamp.kind_;
+    image->generation_ = stamp.generation_;
+    DecodeBody(body, max_value_, image.get());
+    image->lsn_ = stamp.lsn_;
+    std::memcpy(image->data_.data() + BODY, bytes + BODY, TRAILER);
+  } catch (...) {
+    LatchError(std::current_exception());
+    throw;
+  }
   {
     std::lock_guard lock(mutex_);
     page->body_ = image;
@@ -2098,6 +2128,7 @@ auto MetadataEngine::Checkpoint(size_t max_pages) -> MetadataCheckpointResult {
   for (;;) {
     const auto written = s.page_writer_.Write(version, max_pages);
     if (written.outcome_ == MetadataWritebackOutcome::Failed) {
+      s.cache_->LatchError(written.error_);
       return {MetadataCheckpointOutcome::NotPublished, written.error_};
     }
     if (written.outcome_ == MetadataWritebackOutcome::Clean) {
@@ -2109,6 +2140,7 @@ auto MetadataEngine::Checkpoint(size_t max_pages) -> MetadataCheckpointResult {
   submission.ticket_->Wait();
   const auto result = submission.ticket_->Result();
   if (result.outcome_ != JournalOutcome::Durable) {
+    s.cache_->LatchError(result.error_);
     std::lock_guard<std::mutex> view(s.view_mutex_);
     s.ready_ = false;
     return {MetadataCheckpointOutcome::NotPublished, result.error_};
@@ -2117,13 +2149,19 @@ auto MetadataEngine::Checkpoint(size_t max_pages) -> MetadataCheckpointResult {
     s.bootstrap_.PublishMetadataCheckpoint(s.journal_.CheckpointRef(result.begin_));
     s.journal_.RetireBefore(result.begin_);
   } catch (...) {
+    const auto err = std::current_exception();
+    s.cache_->LatchError(err);
     std::lock_guard<std::mutex> view(s.view_mutex_);
     s.ready_ = false;
-    return {MetadataCheckpointOutcome::Indeterminate, std::current_exception()};
+    return {MetadataCheckpointOutcome::Indeterminate, err};
   }
   // No subsequent Commit can run before this cycle is installed.
   s.checkpoint_lsn_ = covered;
   return {MetadataCheckpointOutcome::Durable, nullptr};
+}
+
+auto MetadataEngine::RecordedError() const -> std::exception_ptr {
+  return impl_ && impl_->cache_ ? impl_->cache_->RecordedError() : nullptr;
 }
 
 auto MetadataEngine::DataRegionInfo() const -> RegionInfo {

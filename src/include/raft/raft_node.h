@@ -98,6 +98,9 @@ class RaftNode {
   auto SnapshotQuotaDeferred() const noexcept -> bool { return snapshot_quota_deferred_; }
   auto SnapshotCandidateBudgetAvailable() const noexcept -> bool;
   void ClearSnapshotQuotaDeferred() noexcept;
+  auto SnapshotExportDeferred() const noexcept -> bool {
+    return snapshot_export_retry_after_ != 0 && now_ms_ < snapshot_export_retry_after_;
+  }
   auto SnapshotInProgress() const -> bool { return snapshot_building_; }
   auto SnapshotCaptured() const -> bool { return snapshot_build_ != nullptr; }
   void Poll();
@@ -229,6 +232,7 @@ class RaftNode {
   };
   std::map<NodeId, SnapshotTransfer> snapshot_transfers_;
   std::map<NodeId, uint64_t> snapshot_retry_deadlines_;
+  uint64_t snapshot_export_retry_after_{0};
   struct IncomingDelta {
     uint64_t term_, leader_, session_, deadline_;
     std::string target_;

@@ -378,6 +378,7 @@ void RaftNode::FailStop() {
   match_index_.clear();
   snapshot_transfers_.clear();
   snapshot_retry_deadlines_.clear();
+  snapshot_export_retry_after_ = 0;
   pending_read_indexes_.clear();
   completed_read_indexes_.clear();
 }
@@ -531,6 +532,7 @@ auto RaftNode::BecomeLeader() -> Operation {
   last_request_id_.clear();
   snapshot_transfers_.clear();
   snapshot_retry_deadlines_.clear();
+  snapshot_export_retry_after_ = 0;
   pending_read_indexes_.clear();
   completed_read_indexes_.clear();
   const auto initial_next = durable_tip_ + 1;
@@ -588,6 +590,7 @@ auto RaftNode::ObserveHigherTerm(uint64_t term) -> Operation {
   match_index_.clear();
   snapshot_transfers_.clear();
   snapshot_retry_deadlines_.clear();
+  snapshot_export_retry_after_ = 0;
   pending_read_indexes_.clear();
   completed_read_indexes_.clear();
   ResetElectionDeadline();
@@ -1427,6 +1430,18 @@ auto RaftNode::FinishSnapshotCapture() -> Operation {
   work.reset();
   capture->build_ = {};  // Release captured views before cancel/publish commits.
   if (error) {
+    if (IsTransientSpaceError(error)) {
+      // Local checkpoint root (if published) remains authoritative and pinned;
+      // previous Raft snapshot remains retained for followers. Cancel ONLY the
+      // unpublished Raft export candidate and apply bounded cooldown.
+      state_machine_->SetRaftSnapshotProgress(SnapshotPhase::Cancel, capture->index_);
+      co_await Slow([&] { try { capture->cancel_(); } catch (...) {} return true; });
+      const auto backoff = std::clamp<uint64_t>(config_.heartbeat_interval_ms_, 50, 1000);
+      snapshot_export_retry_after_ = now_ms_ + std::min(backoff, UINT64_MAX - now_ms_);
+      state_machine_->SetRaftSnapshotProgress(SnapshotPhase::None, 0);
+      snapshot_building_ = false;
+      co_return;
+    }
     co_await Slow([&] { try { capture->cancel_(); } catch (...) {} return true; });
     snapshot_building_ = false;
     std::rethrow_exception(error);
@@ -1450,6 +1465,7 @@ auto RaftNode::FinishSnapshotCapture() -> Operation {
 }
 auto RaftNode::FinishSnapshotPublication() -> Operation {
   ClearSnapshotQuotaDeferred();
+  snapshot_export_retry_after_ = 0;
   const auto recovery_base = co_await Slow([&] { return snapshot_store_->OldestRetained(); });
   if (!recovery_base.has_value()) {
     throw std::runtime_error("published Raft snapshot has no recovery base");
