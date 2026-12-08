@@ -910,6 +910,10 @@ auto MetadataCache::ReportPressure(ImageUse use, bool byte_budget, const Reclaim
   result.reclaim_nonreloadable_skipped_ = miss.nonreloadable_skipped_;
   result.reclaim_tries_ = miss.tries_;
   result.reclaim_stop_ = miss.stop_;
+  uint64_t uncommitted_lsn0 = 0;
+  uint64_t overwritten_old = 0;
+  uint64_t min_old_lsn = std::numeric_limits<uint64_t>::max();
+  uint64_t max_old_lsn = 0;
   {
     std::lock_guard lock(mutex_);
     result.event_ = ++pressure_events_[static_cast<size_t>(use)];
@@ -929,6 +933,13 @@ auto MetadataCache::ReportPressure(ImageUse use, bool byte_budget, const Reclaim
           ++result.pending_;
         } else {
           ++result.other_nonreloadable_;
+          if (page->lsn_ == 0) {
+            ++uncommitted_lsn0;
+          } else {
+            ++overwritten_old;
+            min_old_lsn = std::min(min_old_lsn, page->lsn_);
+            max_old_lsn = std::max(max_old_lsn, page->lsn_);
+          }
         }
       }
     }
@@ -937,10 +948,15 @@ auto MetadataCache::ReportPressure(ImageUse use, bool byte_budget, const Reclaim
   if (result.ownership_sampled_) {
     const char *origin = use == ImageUse::Preserve ? "preserve_old" : (use == ImageUse::Read ? "cold_read" : "create");
     std::fprintf(stderr, "metadata_image_pressure origin=%s admission=%s count=%llu live=%u limit=%u "
-                         "pending=%llu other_nonreloadable=%llu shared_reloadable=%llu sole_reloadable=%llu\n",
+                         "pending=%llu other_nonreloadable=%llu (uncommitted_lsn0=%llu overwritten_old=%llu "
+                         "old_lsn=[%llu..%llu]) shared_reloadable=%llu sole_reloadable=%llu\n",
                  origin, byte_budget ? "byte_budget" : "page_limit", static_cast<unsigned long long>(result.event_),
                  result.live_, result.limit_, static_cast<unsigned long long>(result.pending_),
                  static_cast<unsigned long long>(result.other_nonreloadable_),
+                 static_cast<unsigned long long>(uncommitted_lsn0),
+                 static_cast<unsigned long long>(overwritten_old),
+                 static_cast<unsigned long long>(overwritten_old == 0 ? 0 : min_old_lsn),
+                 static_cast<unsigned long long>(max_old_lsn),
                  static_cast<unsigned long long>(result.shared_reloadable_),
                  static_cast<unsigned long long>(result.sole_reloadable_));
   }

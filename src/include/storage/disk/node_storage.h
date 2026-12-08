@@ -144,6 +144,13 @@ class NodeStorage {
   void ShareObjectRangeBatched(const std::function<ObjectMappingSnapshot()> &source, ObjectKey key,
                                ObjectKey destination, uint64_t offset, uint64_t length, uint64_t destination_offset,
                                const std::atomic<bool> *cancelled = nullptr);
+  /** Share spans already pinned by an in-memory ObjectReadLease onto an empty
+   * destination range without retaining a long-lived source MetadataSnapshot.
+   * When allowed_ranges is non-empty, it must be sorted and non-overlapping;
+   * only the intersection with lease.Spans() is shared. */
+  void ShareProtectedLeaseBatched(const ObjectReadLease &lease, ObjectKey destination,
+                                  const std::vector<StorageByteRange> &allowed_ranges = {},
+                                  const std::atomic<bool> *cancelled = nullptr);
   auto ReadObject(const ObjectMappingSnapshot &base, ObjectKey key, uint64_t offset, uint64_t length) -> ObjectRead;
   auto ReadObjectInto(const ObjectMappingSnapshot &base, ObjectKey key, uint64_t offset, uint64_t length,
                       ObjectReadTarget target) -> ObjectRead;

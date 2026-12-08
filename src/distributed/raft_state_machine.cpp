@@ -446,7 +446,7 @@ void BusTubRaftStateMachine::OpenLocalCheckpoint() {
   auto capture = frozen->Capture(count, std::nullopt);
   auto state = std::make_shared<WorkingState>();
   state->retirer_ = workspace_retirer_;
-  state->object_pages_ = ObjectPageStorage::Clone(deployment.storage_, capture);
+  state->object_pages_ = ObjectPageStorage::Clone(deployment.storage_, std::move(capture));
   state->buffer_pool_manager_ =
       std::make_unique<BufferPoolManager>(buffer_pool_size_, state->object_pages_, deployment.cache_);
   if (count > INT32_MAX) throw std::runtime_error("checkpoint has exhausted page identities");
@@ -542,7 +542,7 @@ auto BusTubRaftStateMachine::BuildCheckpoint(CapturedCheckpoint &captured, bool 
   auto &track = raft_snapshot ? raft_snapshot_progress_ : checkpoint_progress_;
   const auto index = record.point_.index_;
   track.Store(SnapshotPhase::Clone, index);
-  auto candidate = ObjectPageStorage::Clone(deployment.storage_, *capture, &snapshot_cancelled_,
+  auto candidate = ObjectPageStorage::Clone(deployment.storage_, std::move(*capture), &snapshot_cancelled_,
                                             [this](uint64_t space) { workspace_retirer_->Enqueue(space); });
   auto outcome = CheckpointSubmitOutcome::NotCommitted;
   try {

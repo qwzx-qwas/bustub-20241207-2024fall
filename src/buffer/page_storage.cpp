@@ -297,85 +297,189 @@ void ObjectPageStorage::RetireAbandoned(std::shared_ptr<NodeStorage> storage, Ob
 }
 auto ObjectPageStorage::Capture(uint64_t next_page, std::optional<std::vector<page_id_t>> pages) -> ObjectPageCapture {
   std::lock_guard<std::mutex> lock(impl_->allocation_);
-  if (pages) std::sort(pages->begin(), pages->end());
-  ObjectPageCapture capture(impl_->storage_->Objects(), impl_->space_, impl_->objects_, next_page, impl_->options_,
-                            std::move(pages));
-  for (uint64_t n = 1; n <= impl_->objects_; ++n) {
-    const auto begin = (n - 1) * impl_->options_.pages_per_object_;
-    if (capture.pages_) {
-      const auto found = std::lower_bound(capture.pages_->begin(), capture.pages_->end(), begin);
-      if (found == capture.pages_->end() ||
-          uint64_t{static_cast<uint32_t>(*found)} >= begin + impl_->options_.pages_per_object_)
-        continue;
+  if (pages) {
+    std::sort(pages->begin(), pages->end());
+    pages->erase(std::unique(pages->begin(), pages->end()), pages->end());
+  }
+  // Keep the metadata snapshot strictly local to Capture(); releasing it on
+  // return prevents Clone() from pinning overwritten metadata page images.
+  const auto view = impl_->storage_->Objects();
+  ObjectPageCapture capture(impl_->space_, impl_->objects_, next_page, impl_->options_);
+
+  auto clip_ranges = [](const std::vector<StorageByteRange> &src, uint64_t lo,
+                        uint64_t hi) -> std::vector<StorageByteRange> {
+    std::vector<StorageByteRange> out;
+    for (const auto &r : src) {
+      const uint64_t r_lo = std::max(lo, r.Offset());
+      const uint64_t r_hi = std::min(hi, r.Offset() + r.Size());
+      if (r_lo < r_hi) {
+        out.push_back(*StorageByteRange::Create(r_lo, r_hi - r_lo));
+      }
     }
+    return out;
+  };
+
+  constexpr size_t kMaxDirectLeasesPerObject = 8;
+  for (uint64_t n = 1; n <= impl_->objects_; ++n) {
+    const uint64_t begin_page = (n - 1) * impl_->options_.pages_per_object_;
+    if (next_page <= begin_page) {
+      break;
+    }
+    const uint64_t end_page = std::min<uint64_t>(begin_page + impl_->options_.pages_per_object_, next_page);
+    const uint64_t cap_bytes = (end_page - begin_page) * BUSTUB_PAGE_SIZE;
+
+    std::vector<StorageByteRange> intervals;
+    if (pages) {
+      auto it = std::lower_bound(pages->begin(), pages->end(), static_cast<page_id_t>(begin_page));
+      while (it != pages->end() && *it >= 0 && static_cast<uint64_t>(*it) < end_page) {
+        const uint64_t run_first = static_cast<uint64_t>(*it);
+        auto next_it = it + 1;
+        while (next_it != pages->end() && *next_it == *(next_it - 1) + 1 &&
+               static_cast<uint64_t>(*next_it) < end_page) {
+          ++next_it;
+        }
+        const uint64_t run_last = static_cast<uint64_t>(*(next_it - 1));
+        const uint64_t start = (run_first - begin_page) * BUSTUB_PAGE_SIZE;
+        const uint64_t stop = (run_last - begin_page + 1) * BUSTUB_PAGE_SIZE;
+        intervals.push_back(*StorageByteRange::Create(start, stop - start));
+        it = next_it;
+      }
+      if (intervals.empty()) {
+        continue;
+      }
+    }
+
     const ObjectKey key{impl_->space_, n};
-    const auto size = capture.view_.Describe(key).size_;
-    const auto ranges = capture.view_.Resolve(key, 0, size);
-    if (ranges.complete_ && std::none_of(ranges.spans_.begin(), ranges.spans_.end(),
-                                         [](const auto &span) { return span.data_.has_value(); }))
+    const uint64_t size = std::min<uint64_t>(view.Describe(key).size_, cap_bytes);
+    if (size == 0) {
       continue;
-    capture.leases_.push_back(impl_->storage_->ProtectObject(capture.view_, key, 0, size));
+    }
+    const auto probe = view.Resolve(key, 0, size);
+    if (probe.complete_ && std::none_of(probe.spans_.begin(), probe.spans_.end(),
+                                        [](const auto &span) { return span.data_.has_value(); })) {
+      continue;
+    }
+
+    std::function<void(uint64_t, uint64_t, std::vector<StorageByteRange>)> protect_range =
+        [&](uint64_t start, uint64_t stop, std::vector<StorageByteRange> allowed) {
+          if (start >= stop) {
+            return;
+          }
+          try {
+            auto lease = impl_->storage_->ProtectObject(view, key, start, stop - start);
+            const bool has_data = std::any_of(lease.Spans().begin(), lease.Spans().end(),
+                                              [](const auto &span) { return span.data_.has_value(); });
+            if (has_data) {
+              capture.captured_leases_.push_back({n, std::move(lease), std::move(allowed)});
+            }
+          } catch (const ObjectMappingPlanFull &) {
+            const uint64_t num_pages = (stop - start) / BUSTUB_PAGE_SIZE;
+            if (num_pages <= 1) {
+              throw;
+            }
+            const uint64_t mid = start + (num_pages / 2) * BUSTUB_PAGE_SIZE;
+            if (allowed.empty()) {
+              protect_range(start, mid, {});
+              protect_range(mid, stop, {});
+            } else {
+              auto left = clip_ranges(allowed, start, mid);
+              auto right = clip_ranges(allowed, mid, stop);
+              if (!left.empty()) {
+                protect_range(start, mid, std::move(left));
+              }
+              if (!right.empty()) {
+                protect_range(mid, stop, std::move(right));
+              }
+            }
+          }
+        };
+
+    if (!pages) {
+      protect_range(0, size, {});
+    } else {
+      intervals = clip_ranges(intervals, 0, size);
+      if (intervals.empty()) {
+        continue;
+      }
+      if (intervals.size() <= kMaxDirectLeasesPerObject) {
+        for (const auto &iv : intervals) {
+          protect_range(iv.Offset(), iv.Offset() + iv.Size(), {});
+        }
+      } else {
+        const uint64_t bound_start = intervals.front().Offset();
+        const uint64_t bound_stop = intervals.back().Offset() + intervals.back().Size();
+        protect_range(bound_start, bound_stop, std::move(intervals));
+      }
+    }
+  }
+
+  uint64_t cursor = 1;
+  size_t page_limit = 64;
+  for (;;) {
+    std::vector<ObjectControlEntry> entries;
+    try {
+      entries = view.Controls({impl_->space_, 0}, cursor, page_limit);
+    } catch (const std::invalid_argument &) {
+      if (page_limit <= 1) {
+        throw;
+      }
+      page_limit = std::max<size_t>(1, page_limit / 2);
+      continue;
+    }
+    if (entries.empty()) {
+      break;
+    }
+    for (const auto &e : entries) {
+      capture.retired_controls_.push_back(e.item_);
+    }
+    cursor = entries.back().item_ + 1;
   }
   return capture;
 }
-auto ObjectPageStorage::Clone(std::shared_ptr<NodeStorage> storage, const ObjectPageCapture &capture,
+auto ObjectPageStorage::Clone(std::shared_ptr<NodeStorage> storage, ObjectPageCapture capture,
                               const std::atomic<bool> *cancelled, std::function<void(uint64_t)> on_abandoned)
     -> std::shared_ptr<ObjectPageStorage> {
   auto result = Create(storage, capture.options_, cancelled);
   try {
     result->EnsurePages(capture.next_, cancelled);
-    // Range construction owns batching; a sparse source is scanned by mappings.
-    for (uint64_t n = 1; n <= capture.objects_; ++n) {
-      const ObjectKey source{capture.space_, n}, destination{result->Space(), n};
-      const auto described = RetryAdmission(*storage, [&] { return capture.view_.Describe(source); }, cancelled);
-      const auto size =
-          std::min<uint64_t>(described.size_,
-                             capture.next_ > (n - 1) * capture.options_.pages_per_object_
-                                 ? (capture.next_ - (n - 1) * capture.options_.pages_per_object_) * BUSTUB_PAGE_SIZE
-                                 : 0);
-      for (uint64_t offset = 0; offset < size;) {
-        const auto resolved =
-            RetryAdmission(*storage, [&] { return capture.view_.Resolve(source, offset, size - offset); }, cancelled);
-        if (resolved.spans_.empty()) throw std::runtime_error("clone mapping made no progress");
-        for (const auto &span : resolved.spans_) {
-          if (!span.data_) continue;
-          if (!capture.pages_) {
-            storage->ShareObjectRangeBatched([&capture] { return capture.view_; }, source, destination, span.offset_,
-                                             span.size_, span.offset_, cancelled);
-            continue;
-          }
-          const auto first = (n - 1) * capture.options_.pages_per_object_;
-          auto page =
-              std::lower_bound(capture.pages_->begin(), capture.pages_->end(), first + span.offset_ / BUSTUB_PAGE_SIZE);
-          while (page != capture.pages_->end()) {
-            const auto begin = (static_cast<uint64_t>(*page) - first) * BUSTUB_PAGE_SIZE;
-            if (begin >= span.offset_ + span.size_) break;
-            auto last = page + 1;
-            while (last != capture.pages_->end() && *last == *(last - 1) + 1 &&
-                   (static_cast<uint64_t>(*last) - first) * BUSTUB_PAGE_SIZE < span.offset_ + span.size_)
-              ++last;
-            const auto start = std::max(begin, span.offset_);
-            const auto stop = std::min<uint64_t>((static_cast<uint64_t>(*(last - 1)) - first + 1) * BUSTUB_PAGE_SIZE,
-                                                 span.offset_ + span.size_);
-            storage->ShareObjectRangeBatched([&capture] { return capture.view_; }, source, destination, start,
-                                             stop - start, start, cancelled);
-            page = last;
-          }
-        }
-        offset = resolved.spans_.back().offset_ + resolved.spans_.back().size_;
+    for (auto &entry : capture.captured_leases_) {
+      if (!entry.lease_) {
+        continue;
       }
+      storage->ShareProtectedLeaseBatched(*entry.lease_, {result->Space(), entry.object_number_},
+                                          entry.allowed_ranges_, cancelled);
+      // Release each lease immediately after its persistent shared references
+      // become durable so pins_ shrink progressively during Clone().
+      entry.lease_.reset();
+      entry.allowed_ranges_.clear();
     }
-    uint64_t cursor = 1;
-    for (;;) {
-      const auto entries =
-          RetryAdmission(*storage, [&] { return capture.view_.Controls({capture.space_, 0}, cursor, 1); }, cancelled);
-      if (entries.empty()) break;
-      const auto &e = entries.front();
-      ObjectTransaction tx{{}, {{{result->Space(), 0}, e.item_, std::vector<std::byte>{std::byte{1}, std::byte{2}}}}};
-      Submit(*storage, tx, cancelled);
-      cursor = e.item_ + 1;
+    size_t idx = 0;
+    size_t batch_limit = 64;
+    while (idx < capture.retired_controls_.size()) {
+      if (cancelled && cancelled->load()) throw ObjectRetryCancelled();
+      const size_t take = std::min(batch_limit, capture.retired_controls_.size() - idx);
+      ObjectTransaction tx;
+      tx.controls_.reserve(take);
+      for (size_t k = 0; k < take; ++k) {
+        tx.controls_.push_back(
+            {{result->Space(), 0}, capture.retired_controls_[idx + k], std::vector<std::byte>{std::byte{1}, std::byte{2}}});
+      }
+      try {
+        storage->CheckControlBatch(tx.controls_);
+        Submit(*storage, tx, cancelled);
+      } catch (const std::invalid_argument &) {
+        if (take <= 1) throw;
+        batch_limit = std::max<size_t>(1, take / 2);
+        continue;
+      } catch (const ObjectMappingPlanFull &) {
+        if (take <= 1) throw;
+        batch_limit = std::max<size_t>(1, take / 2);
+        continue;
+      }
+      idx += take;
     }
   } catch (...) {
+    capture.captured_leases_.clear();
     // Create returned only after descriptor and registry became durable.
     if (on_abandoned) on_abandoned(result->Space());
     throw;

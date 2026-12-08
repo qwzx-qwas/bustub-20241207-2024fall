@@ -114,6 +114,7 @@ struct ObjectReadProtection {
   }
   std::shared_ptr<ObjectReferenceState> state_;
   uint64_t id_{0};
+  ObjectKey object_{};
   std::vector<ObjectSpan> spans_;
 };
 struct ObjectOverwriteProtection {
@@ -218,6 +219,7 @@ struct ObjectReferenceManager::Impl {
       -> std::shared_ptr<ObjectReadProtection> {
     Call call(*state_);
     auto protection = std::make_shared<ObjectReadProtection>(state_);
+    protection->object_ = object;
     const auto end = End(offset, length);
     auto cursor = offset;
     std::vector<ProtectedRange> ranges;
@@ -247,6 +249,7 @@ struct ObjectReferenceManager::Impl {
   auto ProtectOwned(ObjectKey owner, const ObjectSpan &span) -> std::shared_ptr<ObjectReadProtection> {
     Call call(*state_);
     auto p = std::make_shared<ObjectReadProtection>(state_);
+    p->object_ = owner;
     p->spans_.push_back(span);
     const auto unit = context_->unit_;
     const auto begin = span.data_->offset_ / unit * unit;
@@ -503,6 +506,7 @@ struct ObjectReferenceManager::Impl {
 
 ObjectReadLease::ObjectReadLease(std::shared_ptr<ObjectReadProtection> protection)
     : protection_(std::move(protection)) {}
+auto ObjectReadLease::Object() const -> ObjectKey { return protection_->object_; }
 auto ObjectReadLease::Spans() const -> const std::vector<ObjectSpan> & { return protection_->spans_; }
 ObjectReferenceManager::ObjectReferenceManager(ObjectMappingStore &mapping, ObjectReferenceOptions options,
                                                std::shared_ptr<ResourceBudget> memory)

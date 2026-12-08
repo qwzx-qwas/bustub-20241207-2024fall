@@ -8,9 +8,11 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <vector>
 #include "common/config.h"
+#include "storage/byte_range.h"
 #include "storage/disk/object_mapping.h"
 #include "storage/disk/object_reference.h"
 
@@ -68,19 +70,17 @@ class ObjectPageCapture {
 
  private:
   friend class ObjectPageStorage;
-  ObjectPageCapture(ObjectMappingSnapshot view, uint64_t space, uint64_t objects, uint64_t next,
-                    ObjectPageOptions options, std::optional<std::vector<page_id_t>> pages)
-      : view_(std::move(view)),
-        space_(space),
-        objects_(objects),
-        next_(next),
-        options_(options),
-        pages_(std::move(pages)) {}
-  ObjectMappingSnapshot view_;
+  struct CapturedLease {
+    uint64_t object_number_;
+    std::optional<ObjectReadLease> lease_;
+    std::vector<StorageByteRange> allowed_ranges_;
+  };
+  ObjectPageCapture(uint64_t space, uint64_t objects, uint64_t next, ObjectPageOptions options)
+      : space_(space), objects_(objects), next_(next), options_(options) {}
   uint64_t space_, objects_, next_;
   ObjectPageOptions options_;
-  std::optional<std::vector<page_id_t>> pages_;
-  std::vector<ObjectReadLease> leases_;
+  std::vector<CapturedLease> captured_leases_;
+  std::vector<uint64_t> retired_controls_;
 };
 /** A private A working space. Descriptor encoding v1 records page size and K in
  * B. No catalog/snapshot authority is implied by these working pages. Rebuilds
@@ -102,7 +102,7 @@ class ObjectPageStorage : public PageStorage {
   static void RetireAbandoned(std::shared_ptr<NodeStorage> storage, ObjectPageOptions options,
                               const std::vector<uint64_t> &retained);
   auto Capture(uint64_t next_page, std::optional<std::vector<page_id_t>> pages) -> ObjectPageCapture;
-  static auto Clone(std::shared_ptr<NodeStorage> storage, const ObjectPageCapture &capture,
+  static auto Clone(std::shared_ptr<NodeStorage> storage, ObjectPageCapture capture,
                     const std::atomic<bool> *cancelled = nullptr,
                     std::function<void(uint64_t)> on_abandoned = {})
       -> std::shared_ptr<ObjectPageStorage>;

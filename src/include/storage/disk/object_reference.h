@@ -42,6 +42,7 @@ struct ObjectChange;
  */
 class ObjectReadLease {
  public:
+  auto Object() const -> ObjectKey;
   auto Spans() const -> const std::vector<ObjectSpan> &;
 
  private:

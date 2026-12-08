@@ -3611,7 +3611,7 @@ TEST(FinalPerformanceTest, S2CloneAbandonedOnlyAfterDurableCreate) {
     auto retirer = std::make_shared<WorkspaceRetirer>(storage, options);
     uint64_t abandoned = 0;
     a5_sync_countdown.store(fault);
-    EXPECT_THROW(ObjectPageStorage::Clone(storage, *capture, &cancelled, [&](uint64_t space) {
+    EXPECT_THROW(ObjectPageStorage::Clone(storage, std::move(*capture), &cancelled, [&](uint64_t space) {
       abandoned = space;
       retirer->Enqueue(space);
     }), std::exception);
@@ -4426,5 +4426,234 @@ TEST(FinalPerformanceTest, C4WorkspaceRetirerRoundRobinAndStatusExposesPendingCo
   EXPECT_FALSE(retirer->Error());
   EXPECT_FALSE(DistributedNodeTestPeer::FatalError(*node));
   node->Stop();
+}
+
+TEST(FinalPerformanceTest, Commit1CaptureDoesNotPinMetadataUnderLowLivePageLimit) {
+  DeviceFixture f;
+  f.config.deployment_.storage_.metadata_.max_live_pages_ = 32;
+  auto storage = OpenStorage(f);
+  const ObjectPageOptions options{16, {f.config.deployment_.space_, 5}};
+  auto pages = ObjectPageStorage::Create(storage, options);
+  pages->EnsurePages(4);
+
+  struct alignas(4096) AlignedPage {
+    std::array<char, BUSTUB_PAGE_SIZE> data_{};
+  };
+  auto write_page = [&](ObjectPageStorage &target, page_id_t pid, char fill) {
+    auto buf = std::make_shared<AlignedPage>();
+    buf->data_.fill(fill);
+    target.Write({PageBuffer{pid, buf->data_.data(), buf->data_.size(), buf}});
+  };
+  auto read_page = [&](ObjectPageStorage &target, page_id_t pid) -> std::array<char, BUSTUB_PAGE_SIZE> {
+    auto buf = std::make_shared<AlignedPage>();
+    target.Read(PageBuffer{pid, buf->data_.data(), buf->data_.size(), buf});
+    return buf->data_;
+  };
+
+  for (page_id_t p = 0; p < 4; ++p) {
+    write_page(*pages, p, static_cast<char>('A' + p));
+  }
+  auto capture = pages->Capture(4, std::nullopt);
+
+  // While capture is held, drive >100 metadata commits across many keys so any
+  // retained old MetadataSnapshot would exhaust max_live_pages_=32 immediately.
+  auto drain = [&] {
+    while (storage->Writeback(4).outcome_ != MetadataWritebackOutcome::Clean) {}
+  };
+  auto commit_kv = [&](uint64_t k, std::byte val) {
+    for (;;) {
+      try {
+        Durable(storage->Commit(storage->Read(), {{{42, 0, k}, std::vector<std::byte>(4300, val)}}));
+        return;
+      } catch (const MetadataViewConflict &) {
+        continue;
+      }
+    }
+  };
+  for (unsigned k = 0; k < 64; ++k) {
+    commit_kv(k, std::byte{1});
+    drain();
+    if (k % 8 == 7) {
+      ASSERT_EQ(storage->Checkpoint(4).outcome_, MetadataCheckpointOutcome::Durable);
+    }
+  }
+  for (unsigned k = 0; k < 64; ++k) {
+    commit_kv(k, std::byte{2});
+    drain();
+    if (k % 8 == 7) {
+      ASSERT_EQ(storage->Checkpoint(4).outcome_, MetadataCheckpointOutcome::Durable);
+    }
+  }
+  // Also overwrite source pages before Clone runs.
+  for (page_id_t p = 0; p < 4; ++p) {
+    write_page(*pages, p, static_cast<char>('a' + p));
+  }
+
+  auto cloned = ObjectPageStorage::Clone(storage, std::move(capture));
+  for (page_id_t p = 0; p < 4; ++p) {
+    const auto snap = read_page(*cloned, p);
+    EXPECT_EQ(snap[0], static_cast<char>('A' + p));
+    EXPECT_EQ(snap[BUSTUB_PAGE_SIZE - 1], static_cast<char>('A' + p));
+    const auto live = read_page(*pages, p);
+    EXPECT_EQ(live[0], static_cast<char>('a' + p));
+  }
+  storage->Close();
+}
+
+TEST(FinalPerformanceTest, Commit1GhostBlockResurrectionGcS10ReopenAndFinalReclaim) {
+  RetirementFixture f;
+  // Disable automatic background GC so the test drives Reclaim deterministically.
+  f.config.deployment_.storage_.transactions_->gc_interval_ = std::chrono::hours(1);
+  auto storage = OpenStorage(f);
+  const ObjectPageOptions options{4, {f.config.deployment_.space_, 5}};
+  auto pages = ObjectPageStorage::Create(storage, options);
+  pages->EnsurePages(1);
+
+  struct alignas(4096) AlignedPage {
+    std::array<char, BUSTUB_PAGE_SIZE> data_{};
+  };
+  auto write_page = [&](ObjectPageStorage &target, page_id_t pid, char fill) {
+    auto buf = std::make_shared<AlignedPage>();
+    buf->data_.fill(fill);
+    target.Write({PageBuffer{pid, buf->data_.data(), buf->data_.size(), buf}});
+  };
+  auto read_page = [&](ObjectPageStorage &target, page_id_t pid) -> std::array<char, BUSTUB_PAGE_SIZE> {
+    auto buf = std::make_shared<AlignedPage>();
+    target.Read(PageBuffer{pid, buf->data_.data(), buf->data_.size(), buf});
+    return buf->data_;
+  };
+
+  // t0: Write pattern 'A', record its physical allocation ID, then Capture().
+  write_page(*pages, 0, 'A');
+  const ObjectKey src_obj{pages->Space(), 1};
+  const auto resolved_a = storage->Objects().Resolve(src_obj, 0, BUSTUB_PAGE_SIZE);
+  ASSERT_EQ(resolved_a.spans_.size(), 1U);
+  ASSERT_TRUE(resolved_a.spans_[0].data_.has_value());
+  const uint64_t alloc_a = resolved_a.spans_[0].data_->allocation_;
+
+  auto capture = pages->Capture(1, std::nullopt);
+
+  // t1: Foreground overwrites page 0 ('B', then 'C') so alloc_a is detached
+  // from src_obj's latest Mapping into PendingRange while pinned only by pins_.
+  write_page(*pages, 0, 'B');
+  write_page(*pages, 0, 'C');
+  // Wait for deferred write completion on alloc_a so Reclaim actively scans
+  // PendingRange against pins_ (instead of returning early on Key::Deferred).
+  ObjectReclaimResult reclaimed_while_pinned{};
+  ASSERT_TRUE(AwaitRetirement([&] {
+    reclaimed_while_pinned = storage->ReclaimObject(storage->Objects(), src_obj, alloc_a);
+    return reclaimed_while_pinned.pinned_bytes_ > 0;
+  }));
+  EXPECT_EQ(reclaimed_while_pinned.released_bytes_, 0U);
+  EXPECT_GT(reclaimed_while_pinned.pinned_bytes_, 0U);
+
+  // t2 & t3: Clone resurrects SharedUnit 0 -> 1 on alloc_a and releases pins_.
+  auto cloned = ObjectPageStorage::Clone(storage, std::move(capture));
+  const uint64_t cloned_space = cloned->Space();
+  cloned->Seal(1);
+
+  // After pins_ is gone, Reclaim must see SharedUnit=1 and refuse to free alloc_a.
+  const auto reclaimed_while_shared = storage->ReclaimObject(storage->Objects(), src_obj, alloc_a);
+  EXPECT_EQ(reclaimed_while_shared.released_bytes_, 0U);
+  // Another foreground overwrite (exercising S10 reuse path) must not corrupt alloc_a.
+  write_page(*pages, 0, 'D');
+  EXPECT_EQ(read_page(*cloned, 0)[0], 'A');
+  EXPECT_EQ(read_page(*pages, 0)[0], 'D');
+
+  // Reopen storage and verify durable SharedUnit survived restart & data is intact.
+  const uint64_t src_space = pages->Space();
+  cloned.reset();
+  pages.reset();
+  storage->Close();
+
+  storage = std::make_shared<NodeStorage>(f.config.deployment_.storage_);
+  storage->Open();
+  cloned = ObjectPageStorage::Open(storage, cloned_space, options);
+  EXPECT_EQ(read_page(*cloned, 0)[0], 'A');
+  EXPECT_EQ(read_page(*cloned, 0)[BUSTUB_PAGE_SIZE - 1], 'A');
+
+  // Final closure: retire cloned workspace (SharedUnit 1 -> 0) and verify
+  // alloc_a is actually reclaimed with zero permanent orphan leak.
+  cloned.reset();
+  for (;;) {
+    const auto step = ObjectPageStorage::RetireStep(*storage, cloned_space, options);
+    if (step == ObjectPageStorage::RetireResult::Completed) break;
+    ASSERT_NE(step, ObjectPageStorage::RetireResult::ProtectedRoot);
+    if (step != ObjectPageStorage::RetireResult::Progressed) storage->WaitForRetry();
+  }
+  const uint64_t free_before = storage->Usage().data_.free_bytes_;
+  const auto reclaimed_after_drop = storage->ReclaimObject(storage->Objects(), {src_space, 1}, alloc_a);
+  EXPECT_GT(reclaimed_after_drop.released_bytes_, 0U);
+  EXPECT_GT(storage->Usage().data_.free_bytes_, free_before);
+  storage->Close();
+}
+
+TEST(FinalPerformanceTest, Commit1SparseCaptureBoundingLeasePageAlignedSplitAndControlBatching) {
+  DeviceFixture f;
+  // Tight range-per-lease & transaction operation budgets force both page-aligned
+  // binary splitting inside Capture() and batched retired-control commits in Clone().
+  f.config.deployment_.storage_.objects_->references_.max_ranges_per_lease_ = 4;
+  f.config.deployment_.storage_.transactions_->max_operations_ = 4;
+  auto storage = OpenStorage(f);
+  const ObjectPageOptions options{32, {f.config.deployment_.space_, 5}};
+  auto pages = ObjectPageStorage::Create(storage, options);
+  pages->EnsurePages(26);
+
+  struct alignas(4096) AlignedPage {
+    std::array<char, BUSTUB_PAGE_SIZE> data_{};
+  };
+  auto write_page = [&](ObjectPageStorage &target, page_id_t pid, char fill) {
+    auto buf = std::make_shared<AlignedPage>();
+    buf->data_.fill(fill);
+    target.Write({PageBuffer{pid, buf->data_.data(), buf->data_.size(), buf}});
+  };
+  auto read_page = [&](ObjectPageStorage &target, page_id_t pid) -> std::array<char, BUSTUB_PAGE_SIZE> {
+    auto buf = std::make_shared<AlignedPage>();
+    target.Read(PageBuffer{pid, buf->data_.data(), buf->data_.size(), buf});
+    return buf->data_;
+  };
+
+  // Write 20 pages individually so they create separate extents (> max_ranges_per_lease_=4).
+  for (page_id_t p = 0; p < 20; ++p) {
+    write_page(*pages, p, static_cast<char>(0x20 + p));
+  }
+  // Retire 6 high pages (> max_operations_=4) to produce 6 retired control entries.
+  std::array<char, BUSTUB_PAGE_SIZE> link_payload{};
+  link_payload.fill('L');
+  for (page_id_t p = 20; p < 26; ++p) {
+    pages->RetirePage(p, 0, link_payload);
+  }
+  // Restore page 0 pattern after RetirePage wrote link_payload to page 0.
+  write_page(*pages, 0, static_cast<char>(0x20));
+
+  // Select 10 non-contiguous even pages (> kMaxDirectLeasesPerObject=8) -> forces
+  // bounding-interval lease + allowed_ranges_ intersection + page-aligned split.
+  std::vector<page_id_t> selected;
+  for (page_id_t p = 0; p < 20; p += 2) {
+    selected.push_back(p);
+  }
+  auto capture = pages->Capture(26, selected);
+  auto cloned = ObjectPageStorage::Clone(storage, std::move(capture));
+
+  // Selected even pages must match; unselected odd pages must stay all-zero holes.
+  for (page_id_t p = 0; p < 20; ++p) {
+    const auto data = read_page(*cloned, p);
+    if (p % 2 == 0) {
+      EXPECT_EQ(data[0], static_cast<char>(0x20 + p)) << "page=" << p;
+      EXPECT_EQ(data[BUSTUB_PAGE_SIZE - 1], static_cast<char>(0x20 + p)) << "page=" << p;
+    } else {
+      EXPECT_TRUE(std::all_of(data.begin(), data.end(), [](char c) { return c == 0; }))
+          << "unselected page polluted: " << p;
+    }
+  }
+  // All 6 retired control entries must have been copied in batches despite max_operations_=4.
+  for (page_id_t p = 20; p < 26; ++p) {
+    const auto ctrl = storage->Objects().Control({cloned->Space(), 0}, static_cast<uint64_t>(p) + 1);
+    ASSERT_TRUE(ctrl.has_value()) << "missing retired control for page=" << p;
+    ASSERT_EQ(ctrl->size(), 2U);
+    EXPECT_EQ((*ctrl)[0], std::byte{1});
+    EXPECT_EQ((*ctrl)[1], std::byte{2});
+  }
+  storage->Close();
 }
 }  // namespace bustub

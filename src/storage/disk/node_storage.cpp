@@ -753,6 +753,133 @@ void NodeStorage::ShareObjectRangeBatched(const std::function<ObjectMappingSnaps
     done += take;
   }
 }
+void NodeStorage::ShareProtectedLeaseBatched(const ObjectReadLease &lease, ObjectKey destination,
+                                             const std::vector<StorageByteRange> &allowed_ranges,
+                                             const std::atomic<bool> *cancelled) {
+  for (size_t i = 0; i < allowed_ranges.size(); ++i) {
+    if (allowed_ranges[i].Size() == 0) {
+      throw std::invalid_argument("allowed_ranges entries must be non-empty");
+    }
+    if (i > 0 && allowed_ranges[i - 1].Offset() + allowed_ranges[i - 1].Size() > allowed_ranges[i].Offset()) {
+      throw std::invalid_argument("allowed_ranges must be sorted and non-overlapping");
+    }
+  }
+
+  const auto source_key = lease.Object();
+  std::vector<ObjectSpan> share_spans;
+  size_t allow_idx = 0;
+  for (const auto &span : lease.Spans()) {
+    if (!span.data_ || span.size_ == 0) {
+      continue;
+    }
+    if (allowed_ranges.empty()) {
+      auto copy = span;
+      if (!copy.data_->owner_) {
+        copy.data_->owner_ = source_key;
+      }
+      share_spans.push_back(std::move(copy));
+      continue;
+    }
+    const uint64_t span_begin = span.offset_;
+    const uint64_t span_end = span.offset_ + span.size_;
+    while (allow_idx < allowed_ranges.size() &&
+           allowed_ranges[allow_idx].Offset() + allowed_ranges[allow_idx].Size() <= span_begin) {
+      ++allow_idx;
+    }
+    for (size_t j = allow_idx; j < allowed_ranges.size() && allowed_ranges[j].Offset() < span_end; ++j) {
+      const uint64_t lo = std::max(span_begin, allowed_ranges[j].Offset());
+      const uint64_t hi = std::min(span_end, allowed_ranges[j].Offset() + allowed_ranges[j].Size());
+      if (lo >= hi) {
+        continue;
+      }
+      ObjectSpan clipped = span;
+      clipped.offset_ = lo;
+      clipped.size_ = hi - lo;
+      clipped.data_->offset_ = span.data_->offset_ + (lo - span_begin);
+      if (!clipped.data_->owner_) {
+        clipped.data_->owner_ = source_key;
+      }
+      share_spans.push_back(std::move(clipped));
+    }
+  }
+  if (share_spans.empty()) {
+    return;
+  }
+
+  size_t span_idx = 0;
+  uint64_t span_offset = 0;
+  uint64_t byte_bound = 64U * 1024U;
+  size_t span_bound = 64;
+  while (span_idx < share_spans.size()) {
+    if (cancelled && cancelled->load()) throw ObjectRetryCancelled();
+    std::vector<ObjectSpan> batch;
+    size_t next_idx = span_idx;
+    uint64_t next_off = span_offset;
+    uint64_t batch_bytes = 0;
+    while (next_idx < share_spans.size() && batch.size() < span_bound && batch_bytes < byte_bound) {
+      const auto &cur = share_spans[next_idx];
+      const uint64_t rem = cur.size_ - next_off;
+      const uint64_t room = byte_bound - batch_bytes;
+      uint64_t take = std::min(rem, room);
+      if (take < rem && take >= BUSTUB_PAGE_SIZE) {
+        take = (take / BUSTUB_PAGE_SIZE) * BUSTUB_PAGE_SIZE;
+      } else if (take < rem && take < BUSTUB_PAGE_SIZE) {
+        if (!batch.empty()) {
+          break;
+        }
+        take = std::min(rem, uint64_t{BUSTUB_PAGE_SIZE});
+      }
+      if (!StorageByteRange::Create(cur.offset_ + next_off, take)) {
+        throw std::invalid_argument("shared destination range overflows");
+      }
+      ObjectSpan part = cur;
+      part.offset_ = cur.offset_ + next_off;
+      part.size_ = take;
+      part.data_->offset_ = cur.data_->offset_ + next_off;
+      batch.push_back(std::move(part));
+      batch_bytes += take;
+      next_off += take;
+      if (next_off == cur.size_) {
+        ++next_idx;
+        next_off = 0;
+      }
+    }
+
+    JournalResult result;
+    try {
+      result = impl_->ObjectCall([&](ObjectContext &c, uint64_t generation) {
+        auto r = c.mapping_->Share(c.mapping_->Read(), destination, batch);
+        impl_->Outcome(generation, r);
+        return r;
+      });
+    } catch (const MetadataViewConflict &) {
+      WaitForRetry(cancelled);
+      continue;
+    } catch (const MetadataCommitBusy &) {
+      WaitForRetry(cancelled);
+      continue;
+    } catch (const ObjectIOBusy &) {
+      WaitForRetry(cancelled);
+      continue;
+    } catch (const ObjectMappingPlanFull &) {
+      if (batch.size() > 1) {
+        span_bound = std::max<size_t>(1, batch.size() / 2);
+        continue;
+      }
+      if (batch_bytes > BUSTUB_PAGE_SIZE) {
+        byte_bound = std::max<uint64_t>(BUSTUB_PAGE_SIZE, (batch_bytes / 2 / BUSTUB_PAGE_SIZE) * BUSTUB_PAGE_SIZE);
+        continue;
+      }
+      throw;
+    }
+    if (result.outcome_ != JournalOutcome::Durable) {
+      if (result.error_) std::rethrow_exception(result.error_);
+      throw std::runtime_error("shared lease range was not durably committed");
+    }
+    span_idx = next_idx;
+    span_offset = next_off;
+  }
+}
 auto NodeStorage::ReadObject(const ObjectMappingSnapshot &base, ObjectKey key, uint64_t offset, uint64_t length)
     -> ObjectRead {
   return impl_->ObjectCall([&](ObjectContext &c, uint64_t) { return c.io_->Read(base, key, offset, length); });
