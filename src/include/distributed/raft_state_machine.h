@@ -25,6 +25,7 @@
 #include "common/state_visibility.h"
 #include "distributed/bustub_state_machine.h"
 #include "distributed/sql_command_preparer.h"
+#include "execution/executor_context.h"
 #include "raft/state_machine.h"
 #include "recovery/canonical_snapshot.h"
 #include "recovery/node_directory.h"
@@ -171,6 +172,7 @@ class BusTubRaftStateMachine : public RaftStateMachine {
   auto ExecuteReadSql(const std::string &sql, uint64_t minimum_index) const -> PublishedSqlRead;
   auto PublishedAppliedIndex() const -> uint64_t;
   auto CatalogSnapshotForRead() const -> CatalogSnapshot;
+  void SetSortOptions(SortOptions options);
 
  private:
   struct WorkingState;
@@ -197,6 +199,7 @@ class BusTubRaftStateMachine : public RaftStateMachine {
   auto OpenWorkingState(uint64_t last_included_index, const std::vector<std::byte> &catalog_bytes,
                         const std::vector<std::byte> &session_bytes, const std::filesystem::path &directory)
       -> std::unique_ptr<WorkingState>;
+  auto MakeExecutorContext(Transaction *transaction) const -> std::unique_ptr<ExecutorContext>;
 
   std::optional<ObjectPageDeployment> page_deployment_;
   std::shared_ptr<WorkspaceRetirer> workspace_retirer_;
@@ -218,6 +221,7 @@ class BusTubRaftStateMachine : public RaftStateMachine {
   AtomicSnapshotProgress checkpoint_progress_;
   mutable uint64_t next_generation_{0};
   std::filesystem::path active_directory_;
+  SortOptions sort_options_{};
   std::shared_ptr<WorkingState> state_;
   std::unique_ptr<BusTubStateMachine> fsm_;
   std::optional<StateMachineRecoveryPoint> recovered_point_;

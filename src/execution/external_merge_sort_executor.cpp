@@ -11,14 +11,293 @@
 //===----------------------------------------------------------------------===//
 
 #include "execution/executors/external_merge_sort_executor.h"
+
+#include <fcntl.h>
+#include <unistd.h>
+
 #include <algorithm>
-#include <iostream>
+#include <cerrno>
+#include <cstring>
+#include <functional>
 #include <optional>
+#include <string>
+#include <utility>
 #include <vector>
+
 #include "common/config.h"
+#include "execution/executor_context.h"
 #include "execution/plans/sort_plan.h"
 
 namespace bustub {
+
+namespace {
+
+auto EstimateSortEntryBytes(const SortEntry &entry) -> size_t {
+  size_t bytes = sizeof(SortEntry) + entry.second.GetLength() + sizeof(uint32_t);
+  for (const auto &val : entry.first) {
+    bytes += sizeof(Value);
+    if (val.GetTypeId() == TypeId::VARCHAR && !val.IsNull()) {
+      bytes += val.GetStorageSize();
+    }
+  }
+  return bytes;
+}
+
+class BufferedRunWriter {
+ public:
+  template <typename FileT>
+  BufferedRunWriter(FileT *file, size_t buf_bytes, uint64_t *active_spill_bytes, uint64_t max_spill_bytes,
+                    uint64_t *peak_spill_bytes)
+      : write_fn_([file](const void *p, size_t n) { file->WriteAll(p, n); }),
+        file_size_fn_([file]() -> uint64_t { return file->Size(); }),
+        buf_cap_(std::max<size_t>(512, buf_bytes)),
+        active_spill_bytes_(active_spill_bytes),
+        max_spill_bytes_(max_spill_bytes),
+        peak_spill_bytes_(peak_spill_bytes) {
+    buf_.reserve(buf_cap_);
+  }
+
+  auto CurrentOffset() const -> uint64_t { return file_size_fn_() + buf_.size(); }
+
+  void AppendTuple(const Tuple &tuple) {
+    const uint32_t len = tuple.GetLength();
+    const uint64_t rec_bytes = sizeof(uint32_t) + static_cast<uint64_t>(len);
+    if (rec_bytes > max_spill_bytes_ || *active_spill_bytes_ > max_spill_bytes_ - rec_bytes) {
+      throw Exception(ExceptionType::OUT_OF_RANGE, "external merge sort spill budget exceeded");
+    }
+    *active_spill_bytes_ += rec_bytes;
+    if (*active_spill_bytes_ > *peak_spill_bytes_) {
+      *peak_spill_bytes_ = *active_spill_bytes_;
+    }
+
+    if (buf_.size() + rec_bytes > buf_cap_) {
+      Flush();
+    }
+    if (rec_bytes > buf_cap_) {
+      write_fn_(&len, sizeof(uint32_t));
+      if (len > 0) {
+        write_fn_(tuple.GetData(), len);
+      }
+      return;
+    }
+    const auto *len_ptr = reinterpret_cast<const char *>(&len);
+    buf_.insert(buf_.end(), len_ptr, len_ptr + sizeof(uint32_t));
+    if (len > 0) {
+      const auto *data_ptr = tuple.GetData();
+      buf_.insert(buf_.end(), data_ptr, data_ptr + len);
+    }
+  }
+
+  void Flush() {
+    if (!buf_.empty()) {
+      write_fn_(buf_.data(), buf_.size());
+      buf_.clear();
+    }
+  }
+
+ private:
+  std::function<void(const void *, size_t)> write_fn_;
+  std::function<uint64_t()> file_size_fn_;
+  size_t buf_cap_{4096};
+  std::vector<char> buf_;
+  uint64_t *active_spill_bytes_{nullptr};
+  uint64_t max_spill_bytes_{0};
+  uint64_t *peak_spill_bytes_{nullptr};
+};
+
+}  // namespace
+
+//===----------------------------------------------------------------------===//
+// TempSortFile
+//===----------------------------------------------------------------------===//
+
+template <size_t K>
+ExternalMergeSortExecutor<K>::TempSortFile::~TempSortFile() {
+  Close();
+}
+
+template <size_t K>
+ExternalMergeSortExecutor<K>::TempSortFile::TempSortFile(TempSortFile &&other) noexcept
+    : fd_(other.fd_), size_(other.size_) {
+  other.fd_ = -1;
+  other.size_ = 0;
+}
+
+template <size_t K>
+auto ExternalMergeSortExecutor<K>::TempSortFile::operator=(TempSortFile &&other) noexcept -> TempSortFile & {
+  if (this != &other) {
+    Close();
+    fd_ = other.fd_;
+    size_ = other.size_;
+    other.fd_ = -1;
+    other.size_ = 0;
+  }
+  return *this;
+}
+
+template <size_t K>
+auto ExternalMergeSortExecutor<K>::TempSortFile::Create(const std::filesystem::path &dir) -> TempSortFile {
+  std::error_code ec;
+  std::filesystem::path target_dir = dir;
+  if (target_dir.empty()) {
+    target_dir = std::filesystem::temp_directory_path(ec);
+    if (ec) {
+      throw ExecutionException("failed to resolve system temp directory: " + ec.message());
+    }
+  }
+  std::filesystem::create_directories(target_dir, ec);
+  if (ec || !std::filesystem::is_directory(target_dir, ec) || ec) {
+    throw ExecutionException("failed to prepare sort temp directory '" + target_dir.string() + "': " + ec.message());
+  }
+
+  int fd = -1;
+#ifdef O_TMPFILE
+  fd = ::open(target_dir.c_str(), O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
+  if (fd >= 0) {
+    return TempSortFile(fd);
+  }
+  const int open_err = errno;
+  if (open_err != EOPNOTSUPP && open_err != EINVAL && open_err != EISDIR) {
+    throw ExecutionException("failed to open O_TMPFILE sort file in '" + target_dir.string() +
+                             "': " + std::strerror(open_err));
+  }
+#endif
+
+  std::string tmpl = (target_dir / "bustub_sort_XXXXXX").string();
+  std::vector<char> tmpl_buf(tmpl.begin(), tmpl.end());
+  tmpl_buf.push_back('\0');
+  fd = ::mkostemp(tmpl_buf.data(), O_CLOEXEC);
+  if (fd < 0) {
+    const int err = errno;
+    throw ExecutionException("failed to create temp sort file in '" + target_dir.string() + "': " + std::strerror(err));
+  }
+  // Unlink immediately while holding the open FD so crashes/exceptions leave zero files on disk.
+  (void)::unlink(tmpl_buf.data());
+  return TempSortFile(fd);
+}
+
+template <size_t K>
+void ExternalMergeSortExecutor<K>::TempSortFile::WriteAll(const void *data, size_t len) {
+  if (fd_ < 0) {
+    throw ExecutionException("attempted to write to a closed temp sort file");
+  }
+  const auto *ptr = static_cast<const char *>(data);
+  size_t written = 0;
+  while (written < len) {
+    const ssize_t n = ::write(fd_, ptr + written, len - written);
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      const int err = errno;
+      throw ExecutionException(std::string("temp sort file write failed: ") + std::strerror(err));
+    }
+    if (n == 0) {
+      throw ExecutionException("temp sort file short write (0 bytes written)");
+    }
+    written += static_cast<size_t>(n);
+    size_ += static_cast<uint64_t>(n);
+  }
+}
+
+template <size_t K>
+void ExternalMergeSortExecutor<K>::TempSortFile::PreadExact(void *data, size_t len, uint64_t offset) const {
+  if (fd_ < 0) {
+    throw ExecutionException("attempted to read from a closed temp sort file");
+  }
+  auto *ptr = static_cast<char *>(data);
+  size_t got = 0;
+  while (got < len) {
+    const ssize_t n = ::pread(fd_, ptr + got, len - got, static_cast<off_t>(offset + got));
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      const int err = errno;
+      throw ExecutionException(std::string("temp sort file pread failed: ") + std::strerror(err));
+    }
+    if (n == 0) {
+      throw ExecutionException("unexpected EOF reading temp sort file");
+    }
+    got += static_cast<size_t>(n);
+  }
+}
+
+template <size_t K>
+void ExternalMergeSortExecutor<K>::TempSortFile::Close() noexcept {
+  if (fd_ >= 0) {
+    (void)::close(fd_);
+    fd_ = -1;
+  }
+  size_ = 0;
+}
+
+//===----------------------------------------------------------------------===//
+// RunReader
+//===----------------------------------------------------------------------===//
+
+template <size_t K>
+ExternalMergeSortExecutor<K>::RunReader::RunReader(const TempSortFile *file, RunRange range, size_t buf_bytes)
+    : file_(file),
+      next_offset_(range.offset_),
+      end_offset_(range.offset_ + range.length_),
+      buf_(std::max<size_t>(512, buf_bytes)) {}
+
+template <size_t K>
+void ExternalMergeSortExecutor<K>::RunReader::ReadExact(void *dst, size_t n) {
+  auto *out = static_cast<char *>(dst);
+  while (n > 0) {
+    if (buf_pos_ < buf_len_) {
+      const size_t take = std::min(n, buf_len_ - buf_pos_);
+      std::memcpy(out, buf_.data() + buf_pos_, take);
+      buf_pos_ += take;
+      out += take;
+      n -= take;
+      continue;
+    }
+    if (next_offset_ >= end_offset_) {
+      throw ExecutionException("truncated sort run record");
+    }
+    const uint64_t remaining = end_offset_ - next_offset_;
+    if (n > remaining) {
+      throw ExecutionException("sort run record exceeds run boundary");
+    }
+    // Bypass internal buffer for records larger than buf_.size() so oversized VARCHAR tuples work under tiny budgets.
+    if (n >= buf_.size()) {
+      file_->PreadExact(out, n, next_offset_);
+      next_offset_ += n;
+      out += n;
+      n = 0;
+      break;
+    }
+    const size_t to_read = static_cast<size_t>(std::min<uint64_t>(buf_.size(), remaining));
+    file_->PreadExact(buf_.data(), to_read, next_offset_);
+    next_offset_ += to_read;
+    buf_pos_ = 0;
+    buf_len_ = to_read;
+  }
+}
+
+template <size_t K>
+auto ExternalMergeSortExecutor<K>::RunReader::NextTuple(Tuple *out) -> bool {
+  if (!HasMore()) {
+    return false;
+  }
+  uint32_t len = 0;
+  ReadExact(&len, sizeof(uint32_t));
+  if (len == 0) {
+    *out = Tuple(RID{}, nullptr, 0);
+    return true;
+  }
+  std::vector<char> payload(len);
+  ReadExact(payload.data(), len);
+  *out = Tuple(RID{}, payload.data(), len);
+  return true;
+}
+
+//===----------------------------------------------------------------------===//
+// ExternalMergeSortExecutor
+//===----------------------------------------------------------------------===//
 
 template <size_t K>
 ExternalMergeSortExecutor<K>::ExternalMergeSortExecutor(ExecutorContext *exec_ctx, const SortPlanNode *plan,
@@ -27,373 +306,211 @@ ExternalMergeSortExecutor<K>::ExternalMergeSortExecutor(ExecutorContext *exec_ct
 
 template <size_t K>
 ExternalMergeSortExecutor<K>::~ExternalMergeSortExecutor() {
-  current_iterator_ = std::nullopt;
-  for (auto &run : sorted_runs_) {
-    run.DeletePages();
-  }
+  ResetState();
 }
 
 template <size_t K>
-void ExternalMergeSortExecutor<K>::GenerateRun(const std::vector<SortEntry> &run, std::vector<page_id_t> &pages) {
-  if (run.empty()) {
-    return;
-  }
-
-  // 先创建第一个排序页,用bpm先分配一个page，然后将其转换为SortPage指针
-  page_id_t current_page_id = exec_ctx_->GetBufferPoolManager()->NewPage();
-  if (current_page_id == INVALID_PAGE_ID) {
-    throw Exception("BufferPoolManager is full");
-  }
-  auto guard = exec_ctx_->GetBufferPoolManager()->WritePage(current_page_id);
-  auto *sort_page = reinterpret_cast<SortPage *>(guard.GetDataMut());
-
-  pages.push_back(current_page_id);
-  size_t slot_idx = 0;
-
-  for (const auto &entry : run) {
-    const Tuple &t = entry.second;
-    // 尝试将元组写入当前排序页
-    if (!sort_page->WriteTuple(t, tuple_size_, slot_idx)) {
-      // 页面满，更新旧页面的 TupleCount
-      sort_page->SetTupleCount(slot_idx);
-
-      // 如果当前排序页已满，申请新页
-      guard.Drop();
-      current_page_id = exec_ctx_->GetBufferPoolManager()->NewPage();
-      if (current_page_id == INVALID_PAGE_ID) {
-        throw Exception("BufferPoolManager is full");
-      }
-      // 转移 Guard 所有权到新页
-      guard = exec_ctx_->GetBufferPoolManager()->WritePage(current_page_id);
-
-      // 因为sort_page是指针，重新赋值guard后需要重新获取指针
-      sort_page = reinterpret_cast<SortPage *>(guard.GetDataMut());
-      pages.push_back(current_page_id);
-      slot_idx = 0;
-      // 将元组写入新的排序页
-      bool write_success = sort_page->WriteTuple(t, tuple_size_, slot_idx);
-      BUSTUB_ASSERT(write_success, "Tuple size exceeds SortPage capacity");
-    }
-    slot_idx++;
-  }
-  // 更新最后一页的 TupleCount
-  sort_page->SetTupleCount(slot_idx);
-  guard.Drop();
-}
-
-template <size_t K>
-auto ExternalMergeSortExecutor<K>::MergeRuns() -> std::optional<MergeSortRun> {
-  return std::nullopt;
+void ExternalMergeSortExecutor<K>::ResetState() noexcept {
+  in_memory_tuples_.clear();
+  in_memory_idx_ = 0;
+  merge_heap_.clear();
+  readers_.clear();
+  runs_.clear();
+  active_file_.Close();
+  active_spill_bytes_ = 0;
 }
 
 template <size_t K>
 void ExternalMergeSortExecutor<K>::Init() {
-  // 清理之前的状态
-  if (current_iterator_.has_value()) {
-    current_iterator_ = std::nullopt;
-  }
-  for (auto &run : sorted_runs_) {
-    run.DeletePages();
-  }
-  sorted_runs_.clear();
+  ResetState();
+  peak_spill_bytes_ = 0;
+  initial_run_count_ = 0;
+  merge_pass_count_ = 0;
 
-  // 初始化子执行器
   child_executor_->Init();
-  // tuple长度
   const Schema &schema = child_executor_->GetOutputSchema();
-  // SortPage uses fixed-size slots, but Tuple::SerializeTo stores the actual tuple length followed by all varlen
-  // payloads. Reserve the schema maximum so adjacent VARCHAR/VECTOR tuples can never overlap.
-  tuple_size_ = schema.GetInlinedStorageSize() + sizeof(uint32_t);
-  for (const auto column : schema.GetUnlinedColumns()) {
-    const auto &definition = schema.GetColumn(column);
-    tuple_size_ += sizeof(uint32_t) + definition.GetStorageSize();
-    if (definition.GetType() == TypeId::VARCHAR) {
-      tuple_size_++;
-    }
-  }
-  if (tuple_size_ > SortPage::DATA_SIZE) {
-    throw ExecutionException("sort tuple schema exceeds SortPage capacity");
-  }
+  const auto &order_bys = plan_->GetOrderBy();
 
-  // 在init中将子执行器的所有元组读出并写入到排序页中
-  // 同时记录排序页的page_id到sorted_page_ids_,方便之后的合并逻辑
-  Tuple tuple;
-  RID rid;
+  const SortOptions options = exec_ctx_ != nullptr ? exec_ctx_->GetSortOptions() : SortOptions{};
+  const size_t budget = std::max<size_t>(1024, options.memory_budget_bytes_);
+  const uint64_t max_spill_bytes = options.max_spill_bytes_;
+  const size_t min_run_buf = std::min<size_t>(4096, std::max<size_t>(512, budget / 4));
 
-  std::vector<SortEntry> current_run;
-  // 计算每个 run 能容纳的最大元组数
-  // K * SortPage::DATA_SIZE / tuple_size_
-  size_t max_tuples_per_run = (SortPage::DATA_SIZE * K) / tuple_size_;
+  try {
+    std::vector<SortEntry> current_run;
+    size_t current_bytes = 0;
+    std::optional<BufferedRunWriter> initial_writer;
 
-  while (child_executor_->Next(&tuple, &rid)) {
-    // SortKey是一个vector<Value>，表示用于排序的key
-    // 根据order by中的列从tuple中提取对应的Value构成SortKey
-    SortKey key = GenerateSortKey(tuple, plan_->GetOrderBy(), schema);
-    current_run.emplace_back(std::move(key), std::move(tuple));
-
-    // 如果积累在前的元组数量达到了一个run的最大容量，就进行排序并写入磁盘
-    if (current_run.size() >= max_tuples_per_run) {
+    auto flush_initial_run = [&]() {
+      if (current_run.empty()) {
+        return;
+      }
       std::sort(current_run.begin(), current_run.end(), cmp_);
-
-      // 将当前 run 写入磁盘
-      // 用run_page_ids记录该run所使用的所有page_id
-      std::vector<page_id_t> run_page_ids;
-      GenerateRun(current_run, run_page_ids);
-      // 记录排好序的run
-      sorted_runs_.emplace_back(run_page_ids, tuple_size_, exec_ctx_->GetBufferPoolManager());
-      // 丢掉当前run的数据，开始下一个run
+      if (!active_file_.IsOpen()) {
+        // Check spill budget before opening the temp file if max_spill_bytes == 0.
+        const uint64_t first_rec = sizeof(uint32_t) + static_cast<uint64_t>(current_run.front().second.GetLength());
+        if (first_rec > max_spill_bytes) {
+          throw Exception(ExceptionType::OUT_OF_RANGE, "external merge sort spill budget exceeded");
+        }
+        active_file_ = TempSortFile::Create(options.temp_dir_);
+        initial_writer.emplace(&active_file_, min_run_buf, &active_spill_bytes_, max_spill_bytes, &peak_spill_bytes_);
+      }
+      const uint64_t run_start = initial_writer->CurrentOffset();
+      for (const auto &entry : current_run) {
+        initial_writer->AppendTuple(entry.second);
+      }
+      const uint64_t run_end = initial_writer->CurrentOffset();
+      runs_.push_back({run_start, run_end - run_start});
+      ++initial_run_count_;
       current_run.clear();
+      current_bytes = 0;
+    };
+
+    Tuple tuple;
+    RID rid;
+    while (child_executor_->Next(&tuple, &rid)) {
+      SortKey key = GenerateSortKey(tuple, order_bys, schema);
+      SortEntry entry{std::move(key), std::move(tuple)};
+      const size_t entry_bytes = EstimateSortEntryBytes(entry);
+      // Always accept at least 1 record into an empty buffer so oversized tuples never spin on empty flushes.
+      if (!current_run.empty() && current_bytes + entry_bytes > budget) {
+        flush_initial_run();
+      }
+      current_bytes += entry_bytes;
+      current_run.push_back(std::move(entry));
     }
-  }
 
-  // 处理剩余的元组（防止最后一个 run 不满的情况）
-  if (!current_run.empty()) {
-    std::sort(current_run.begin(), current_run.end(), cmp_);
+    // Fast path: everything fit in memory; never touch the filesystem.
+    if (!active_file_.IsOpen()) {
+      std::sort(current_run.begin(), current_run.end(), cmp_);
+      in_memory_tuples_.reserve(current_run.size());
+      for (auto &entry : current_run) {
+        in_memory_tuples_.push_back(std::move(entry.second));
+      }
+      return;
+    }
 
-    std::vector<page_id_t> run_page_ids;
-    GenerateRun(current_run, run_page_ids);
-    sorted_runs_.emplace_back(run_page_ids, tuple_size_, exec_ctx_->GetBufferPoolManager());
-  }
+    // Spill path: flush final run and finish Pass 0.
+    flush_initial_run();
+    initial_writer->Flush();
+    initial_writer.reset();
 
-  // 如果没有数据，直接返回
-  if (sorted_runs_.empty()) {
-    return;
-  }
+    // Multi-pass bounded K-way merge with 2-FD ping-pong when runs exceed max_fan_in.
+    // Reserve min_run_buf for the output write buffer; enforce fan-in >= 2 even under tiny budgets (e.g. 4 KiB).
+    const size_t read_budget_mp = budget > min_run_buf ? (budget - min_run_buf) : min_run_buf;
+    const size_t max_fan_in = std::max<size_t>(2, read_budget_mp / min_run_buf);
+    const HeapCompare heap_cmp{&cmp_};
 
-  // 开始归并排序
-  // 只要还有超过1个 run，就继续归并
-  while (sorted_runs_.size() > 1) {
-    std::vector<MergeSortRun> next_sorted_runs;
-    // 每次取两个 run 进行归并
-    for (size_t i = 0; i < sorted_runs_.size(); i += 2) {
-      if (i + 1 >= sorted_runs_.size()) {
-        // 最后一个单独的 run，直接放入下一轮
-        next_sorted_runs.push_back(std::move(sorted_runs_[i]));
-        continue;
+    while (runs_.size() > max_fan_in) {
+      ++merge_pass_count_;
+      TempSortFile next_file = TempSortFile::Create(options.temp_dir_);
+      BufferedRunWriter pass_writer(&next_file, min_run_buf, &active_spill_bytes_, max_spill_bytes, &peak_spill_bytes_);
+      std::vector<RunRange> next_runs;
+
+      for (size_t group_start = 0; group_start < runs_.size(); group_start += max_fan_in) {
+        const size_t group_end = std::min(runs_.size(), group_start + max_fan_in);
+        const size_t fan_in = group_end - group_start;
+        const size_t per_run_buf = std::max<size_t>(min_run_buf, read_budget_mp / fan_in);
+
+        std::vector<RunReader> pass_readers;
+        pass_readers.reserve(fan_in);
+        std::vector<HeapItem> pass_heap;
+        pass_heap.reserve(fan_in);
+
+        for (size_t i = 0; i < fan_in; ++i) {
+          pass_readers.emplace_back(&active_file_, runs_[group_start + i], per_run_buf);
+          Tuple t;
+          if (pass_readers.back().NextTuple(&t)) {
+            SortKey key = GenerateSortKey(t, order_bys, schema);
+            pass_heap.push_back({{std::move(key), std::move(t)}, i});
+          }
+        }
+        std::make_heap(pass_heap.begin(), pass_heap.end(), heap_cmp);
+
+        const uint64_t out_start = pass_writer.CurrentOffset();
+        while (!pass_heap.empty()) {
+          std::pop_heap(pass_heap.begin(), pass_heap.end(), heap_cmp);
+          HeapItem top = std::move(pass_heap.back());
+          pass_heap.pop_back();
+          pass_writer.AppendTuple(top.entry_.second);
+
+          Tuple next_t;
+          if (pass_readers[top.run_idx_].NextTuple(&next_t)) {
+            SortKey next_key = GenerateSortKey(next_t, order_bys, schema);
+            pass_heap.push_back({{std::move(next_key), std::move(next_t)}, top.run_idx_});
+            std::push_heap(pass_heap.begin(), pass_heap.end(), heap_cmp);
+          }
+        }
+        const uint64_t out_end = pass_writer.CurrentOffset();
+        next_runs.push_back({out_start, out_end - out_start});
       }
 
-      auto &run1 = sorted_runs_[i];
-      auto &run2 = sorted_runs_[i + 1];
-
-      // 归并 run1 和 run2
-
-      // key 缓存
-      std::optional<SortEntry> entry1;
-      std::optional<SortEntry> entry2;
-
-      // 使用作用域来控制迭代器的生命周期
-      // 即iter1和iter2以及它们持有的ReadPageGuard在归并完成后析构，释放pin count
-      {
-        auto iter1 = run1.Begin();
-        auto iter2 = run2.Begin();
-
-        // 两个缓存更新函数
-        // 如果iter还有数据，就生成对应的SortEntry存入缓存entry中
-        // 没有数据就将缓存置为nullopt
-        auto update_entry1 = [&]() {
-          // run1是否还有数据
-          if (iter1 != run1.End()) {
-            // 生成 SortKey
-            SortKey key = GenerateSortKey(*iter1, plan_->GetOrderBy(), schema);
-            entry1.emplace(std::move(key), *iter1);
-          } else {
-            entry1.reset();
-          }
-        };
-
-        auto update_entry2 = [&]() {
-          if (iter2 != run2.End()) {
-            SortKey key = GenerateSortKey(*iter2, plan_->GetOrderBy(), schema);
-            entry2.emplace(std::move(key), *iter2);
-          } else {
-            entry2.reset();
-          }
-        };
-
-        // 初始加载
-        update_entry1();
-        update_entry2();
-
-        // 创建新的 run 的 pages
-        std::vector<page_id_t> new_run_pages;
-
-        // 准备写 Buffer
-        page_id_t current_page_id = exec_ctx_->GetBufferPoolManager()->NewPage();
-        if (current_page_id == INVALID_PAGE_ID) {
-          throw Exception("BufferPoolManager is full");
-        }
-        auto guard = exec_ctx_->GetBufferPoolManager()->WritePage(current_page_id);
-        auto *sort_page = reinterpret_cast<SortPage *>(guard.GetDataMut());
-        new_run_pages.push_back(current_page_id);
-        size_t slot_idx = 0;
-
-        while (entry1.has_value() || entry2.has_value()) {
-          Tuple selected_tuple;
-          bool use_iter1 = false;
-
-          if (!entry1.has_value()) {
-            use_iter1 = false;
-          } else if (!entry2.has_value()) {
-            use_iter1 = true;
-          } else {
-            // 比较两个缓存的 SortEntry
-            use_iter1 = cmp_(*entry1, *entry2);
-          }
-
-          if (use_iter1) {
-            selected_tuple = entry1->second;  // 从缓存中取 tuple
-            ++iter1;
-            update_entry1();  // 更新缓存
-          } else {
-            selected_tuple = entry2->second;
-            ++iter2;
-            update_entry2();
-          }
-
-          // 写 Tuple 到 new run
-          if (!sort_page->WriteTuple(selected_tuple, tuple_size_, slot_idx)) {
-            sort_page->SetTupleCount(slot_idx);
-            guard.Drop();
-            current_page_id = exec_ctx_->GetBufferPoolManager()->NewPage();
-            if (current_page_id == INVALID_PAGE_ID) {
-              throw Exception("BufferPoolManager is full");
-            }
-            guard = exec_ctx_->GetBufferPoolManager()->WritePage(current_page_id);
-            sort_page = reinterpret_cast<SortPage *>(guard.GetDataMut());
-            new_run_pages.push_back(current_page_id);
-            slot_idx = 0;
-            sort_page->WriteTuple(selected_tuple, tuple_size_, slot_idx);
-          }
-          slot_idx++;
-        }
-        sort_page->SetTupleCount(slot_idx);
-        guard.Drop();  // 立即释放 Write Guard
-
-        next_sorted_runs.emplace_back(new_run_pages, tuple_size_, exec_ctx_->GetBufferPoolManager());
-      }  // iter1, iter2 及其持有的 ReadPageGuard 在此处析构
-
-      // 清除旧的 pages (此时 pin count 应该为 0)
-      run1.DeletePages();
-      run2.DeletePages();
+      pass_writer.Flush();
+      // Immediately close the previous unlinked FD so the kernel reclaims its disk blocks.
+      const uint64_t old_bytes = active_file_.Size();
+      active_file_.Close();
+      active_spill_bytes_ = active_spill_bytes_ >= old_bytes ? (active_spill_bytes_ - old_bytes) : 0;
+      active_file_ = std::move(next_file);
+      runs_ = std::move(next_runs);
     }
-    sorted_runs_ = std::move(next_sorted_runs);
-  }
 
-  // 现在只有一个 run 了，就是最终排序结果
-  if (!sorted_runs_.empty()) {
-    current_iterator_ = sorted_runs_[0].Begin();
+    // Prepare final streaming K-way merge state for Next().
+    const size_t final_fan_in = runs_.size();
+    const size_t per_run_buf = std::max<size_t>(min_run_buf, budget / std::max<size_t>(1, final_fan_in));
+    readers_.reserve(final_fan_in);
+    merge_heap_.reserve(final_fan_in);
+    for (size_t i = 0; i < final_fan_in; ++i) {
+      readers_.emplace_back(&active_file_, runs_[i], per_run_buf);
+      Tuple t;
+      if (readers_.back().NextTuple(&t)) {
+        SortKey key = GenerateSortKey(t, order_bys, schema);
+        merge_heap_.push_back({{std::move(key), std::move(t)}, i});
+      }
+    }
+    std::make_heap(merge_heap_.begin(), merge_heap_.end(), heap_cmp);
+  } catch (...) {
+    ResetState();
+    throw;
   }
 }
 
 template <size_t K>
 auto ExternalMergeSortExecutor<K>::Next(Tuple *tuple, RID *rid) -> bool {
-  // 如果没有排序结果（数据），直接返回false
-  if (!current_iterator_.has_value()) {
-    return false;
+  if (!in_memory_tuples_.empty()) {
+    if (in_memory_idx_ >= in_memory_tuples_.size()) {
+      in_memory_tuples_.clear();
+      in_memory_idx_ = 0;
+      return false;
+    }
+    *tuple = std::move(in_memory_tuples_[in_memory_idx_++]);
+    *rid = tuple->GetRid();
+    return true;
   }
-  // 检查是否到达结尾
-  if (*current_iterator_ == sorted_runs_[0].End()) {
-    current_iterator_ = std::nullopt;
-    sorted_runs_[0].DeletePages();
+
+  if (merge_heap_.empty()) {
+    ResetState();
     return false;
   }
 
-  // 取当前元组并推进迭代器
-  *tuple = **current_iterator_;
-  // Rid不太重要
+  const HeapCompare heap_cmp{&cmp_};
+  std::pop_heap(merge_heap_.begin(), merge_heap_.end(), heap_cmp);
+  HeapItem top = std::move(merge_heap_.back());
+  merge_heap_.pop_back();
+
+  Tuple next_t;
+  if (readers_[top.run_idx_].NextTuple(&next_t)) {
+    const Schema &schema = child_executor_->GetOutputSchema();
+    SortKey next_key = GenerateSortKey(next_t, plan_->GetOrderBy(), schema);
+    merge_heap_.push_back({{std::move(next_key), std::move(next_t)}, top.run_idx_});
+    std::push_heap(merge_heap_.begin(), merge_heap_.end(), heap_cmp);
+  }
+
+  *tuple = std::move(top.entry_.second);
   *rid = tuple->GetRid();
-
-  // 必须使用引用解耦，因为 operator++ 是成员函数
-  auto &iter_ref = *current_iterator_;
-  ++iter_ref;
-
+  if (merge_heap_.empty()) {
+    ResetState();
+  }
   return true;
-}
-
-auto MergeSortRun::Iterator::operator++() -> Iterator & {
-  if (sort_page_ == nullptr) {
-    return *this;
-  }
-  // 尝试在当前页中推进slot_idx_
-  slot_idx_++;
-  // 如果当前页的slot_idx_已经到达该页的tuple数量，就需要加载下一页
-  if (slot_idx_ >= static_cast<size_t>(sort_page_->GetTupleCount())) {
-    // 释放旧页
-    if (page_guard_.has_value()) {
-      page_guard_->Drop();
-    }
-    sort_page_ = nullptr;
-    page_idx_++;
-
-    slot_idx_ = 0;  // 重置 slot_idx_, 确保与 End() 状态一致
-
-    // 如果还有页，加载下一页
-    if (page_idx_ < run_->pages_.size()) {
-      auto guard = run_->bpm_->ReadPage(run_->pages_[page_idx_]);
-      sort_page_ = guard.As<SortPage>();
-      page_guard_ = std::move(guard);
-
-      // 如果读取失败或者页面无效，强制置为 End 状态
-      if (sort_page_ == nullptr) {
-        page_idx_ = run_->pages_.size();
-        if (page_guard_.has_value()) {
-          page_guard_->Drop();
-        }
-      }
-    }
-  }
-  return *this;
-}
-
-auto MergeSortRun::Iterator::operator*() -> Tuple {
-  BUSTUB_ASSERT(sort_page_ != nullptr, "Dereferencing end iterator or invalid page");
-  return sort_page_->ReadTuple(run_->tuple_size_, slot_idx_);
-}
-
-auto MergeSortRun::Iterator::operator==(const Iterator &other) const -> bool {
-  return page_idx_ == other.page_idx_ && slot_idx_ == other.slot_idx_ && run_ == other.run_;
-}
-
-auto MergeSortRun::Iterator::operator!=(const Iterator &other) const -> bool { return !(*this == other); }
-
-auto MergeSortRun::Begin() -> Iterator {
-  Iterator iter(this);
-  if (!pages_.empty()) {
-    iter.page_idx_ = 0;
-    iter.slot_idx_ = 0;
-    auto guard = bpm_->ReadPage(pages_[0]);
-    iter.sort_page_ = guard.As<SortPage>();
-    iter.page_guard_ = std::move(guard);
-
-    // 如果读取失败，直接作为 End 处理
-    if (iter.sort_page_ == nullptr) {
-      iter.page_guard_ = std::nullopt;
-      iter.page_idx_ = pages_.size();
-      return iter;
-    }
-
-    // 处理空 run 的情况
-    if (iter.sort_page_->GetTupleCount() == 0) {
-      // 如果第一页就是空的，直接跳到 End
-      iter.page_guard_ = std::nullopt;
-      iter.sort_page_ = nullptr;
-      iter.page_idx_ = pages_.size();
-    }
-  } else {
-    // 空 run，直接是 End 状态
-    iter.page_idx_ = 0;
-    iter.slot_idx_ = 0;
-    iter.sort_page_ = nullptr;
-  }
-  return iter;
-}
-
-auto MergeSortRun::End() -> Iterator {
-  Iterator iter(this);
-  iter.page_idx_ = pages_.size();
-  iter.slot_idx_ = 0;
-  iter.sort_page_ = nullptr;
-  return iter;
 }
 
 template class ExternalMergeSortExecutor<2>;

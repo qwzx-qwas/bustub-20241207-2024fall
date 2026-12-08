@@ -44,6 +44,10 @@ auto SingleNodeCommandRuntime::CommitSql(const std::string &sql, uint64_t client
   try {
     ExecutorContext context(transaction, recovered_->catalog_.get(), recovered_->buffer_pool_manager_.get(), &reader,
                             nullptr, false);
+    SortOptions sort_options{};
+    sort_options.temp_dir_ = node_directory_->TempDirectory();
+    storage_->CreateDirectories(sort_options.temp_dir_);
+    context.SetSortOptions(std::move(sort_options));
     batch = SqlCommandPreparer(&context).Prepare(sql, client_id, request_id, request_fingerprint);
     reader.EndRead(transaction);
   } catch (...) {

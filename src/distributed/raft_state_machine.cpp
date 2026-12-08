@@ -1012,7 +1012,26 @@ BusTubRaftStateMachine::BusTubRaftStateMachine(NodeDirectory *node_directory, st
     : node_directory_(node_directory),
       storage_(std::move(storage)),
       buffer_pool_size_(buffer_pool_size),
-      runtime_directory_(node_directory_->WorkingDirectory() / "bustub-raft-fsm") {}
+      runtime_directory_(node_directory_->WorkingDirectory() / "bustub-raft-fsm") {
+  sort_options_.temp_dir_ = node_directory_->TempDirectory();
+  storage_->CreateDirectories(sort_options_.temp_dir_);
+}
+
+void BusTubRaftStateMachine::SetSortOptions(SortOptions options) {
+  std::lock_guard lifecycle(lifecycle_mutex_);
+  if (options.temp_dir_.empty()) {
+    options.temp_dir_ = node_directory_->TempDirectory();
+  }
+  sort_options_ = std::move(options);
+}
+
+auto BusTubRaftStateMachine::MakeExecutorContext(Transaction *transaction) const -> std::unique_ptr<ExecutorContext> {
+  auto context = std::make_unique<ExecutorContext>(transaction, state_->catalog_.get(),
+                                                   state_->buffer_pool_manager_.get(),
+                                                   state_->transaction_manager_.get(), nullptr, false);
+  context->SetSortOptions(sort_options_);
+  return context;
+}
 
 void BusTubRaftStateMachine::InitializeEmpty() {
   storage_->RemoveTree(runtime_directory_);
@@ -1247,11 +1266,10 @@ auto BusTubRaftStateMachine::AnalyzeSql(const std::string &sql, uint64_t client,
                                         const RequestFingerprintV1 &fingerprint) const -> SqlWritePlan {
   std::lock_guard lifecycle(lifecycle_mutex_);
   auto shared = visibility_.LockShared();
-  ExecutorContext context(nullptr, state_->catalog_.get(), state_->buffer_pool_manager_.get(),
-                          state_->transaction_manager_.get(), nullptr, false);
+  auto context = MakeExecutorContext(nullptr);
   SqlWritePlan plan;
   try {
-    plan = SqlCommandPreparer(&context).Analyze(sql, client, request, fingerprint);
+    plan = SqlCommandPreparer(context.get()).Analyze(sql, client, request, fingerprint);
   } catch (const Exception &e) {
     if (!IsSqlClientException(e)) throw;
     throw SqlRequestError(e.what());
@@ -1269,11 +1287,10 @@ auto BusTubRaftStateMachine::PrepareSql(const SqlWritePlan &plan, uint64_t clien
     return std::nullopt;
   auto *transaction = state_->transaction_manager_->BeginReadAt(fsm_->PublishedAppliedIndex());
   ShortRead read{state_->transaction_manager_.get(), transaction};
-  ExecutorContext context(transaction, state_->catalog_.get(), state_->buffer_pool_manager_.get(),
-                          state_->transaction_manager_.get(), nullptr, false);
+  auto context = MakeExecutorContext(transaction);
   TransactionCommandBatch batch;
   try {
-    batch = SqlCommandPreparer(&context, command_bytes).Prepare(plan, client, request, fingerprint);
+    batch = SqlCommandPreparer(context.get(), command_bytes).Prepare(plan, client, request, fingerprint);
   } catch (const Exception &e) {
     if (!IsSqlClientException(e)) throw;
     throw SqlRequestError(e.what());
@@ -1290,9 +1307,8 @@ auto BusTubRaftStateMachine::PrepareSql(const std::string &sql, uint64_t client_
   auto *transaction = state_->transaction_manager_->BeginReadAt(fsm_->PublishedAppliedIndex());
   ShortRead read{state_->transaction_manager_.get(), transaction};
   {
-    ExecutorContext context(transaction, state_->catalog_.get(), state_->buffer_pool_manager_.get(),
-                            state_->transaction_manager_.get(), nullptr, false);
-    auto result = SqlCommandPreparer(&context).Prepare(sql, client_id, request_id, request_fingerprint);
+    auto context = MakeExecutorContext(transaction);
+    auto result = SqlCommandPreparer(context.get()).Prepare(sql, client_id, request_id, request_fingerprint);
     state_->transaction_manager_->EndRead(transaction);
     return result;
   }
@@ -1405,10 +1421,9 @@ auto BusTubRaftStateMachine::ExecuteReadSql(const std::string &sql, uint64_t min
     auto *transaction = state_->transaction_manager_->BeginReadAt(static_cast<timestamp_t>(read_timestamp));
     ShortRead read{state_->transaction_manager_.get(), transaction};
     {
-      ExecutorContext context(transaction, state_->catalog_.get(), state_->buffer_pool_manager_.get(),
-                              state_->transaction_manager_.get(), nullptr, false);
+      auto context = MakeExecutorContext(transaction);
       std::vector<Tuple> tuples;
-      if (!state_->execution_engine_->Execute(plan, &tuples, transaction, &context)) {
+      if (!state_->execution_engine_->Execute(plan, &tuples, transaction, context.get())) {
         throw std::runtime_error("read query execution failed");
       }
       ClientQueryResultV1 result;

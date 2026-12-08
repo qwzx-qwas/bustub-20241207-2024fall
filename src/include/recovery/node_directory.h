@@ -35,6 +35,7 @@ class NodeDirectory {
   auto StateDirectory() const -> std::filesystem::path { return root_ / "state"; }
   auto WorkingDirectory() const -> std::filesystem::path { return root_ / "working"; }
   auto WorkingDatabase() const -> std::filesystem::path { return WorkingDirectory() / "db.bustub"; }
+  auto TempDirectory() const -> std::filesystem::path { return root_ / "tmp"; }
 
   /**
    * Creates the immutable node.conf identity on first use and fail-closes if a

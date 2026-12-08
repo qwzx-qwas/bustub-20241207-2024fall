@@ -13,10 +13,9 @@
 #pragma once
 
 #include <cstddef>
-#include <iostream>
+#include <cstdint>
+#include <filesystem>
 #include <memory>
-#include <optional>
-#include <utility>
 #include <vector>
 #include "common/config.h"
 #include "common/exception.h"
@@ -29,178 +28,8 @@
 namespace bustub {
 
 /**
- * Page to hold the intermediate data for external merge sort.
- *
- * Only fixed-length data will be supported in Fall 2024.
- */
-// 用于专门储存外部归并排序的中间数据的页面
-// 由于只测试固定长度元组
-// 完全可以把page分为两部分，前面是元数据，后面是实际数据
-// 元数据用来记录有多少元组
-// 实际数据用来存储元组（连续的内存）
-class SortPage {
- public:
-  /**
-   * TODO: Define and implement the methods for reading data from and writing data to the sort
-   * page. Feel free to add other helper methods.
-   */
-
-  // 用32位整数记录当前页面中元组的数量
-  static constexpr size_t HEADER_SIZE = sizeof(int32_t);
-  // 剩下的页面用来存储实际数据
-  static constexpr size_t DATA_SIZE = BUSTUB_PAGE_SIZE - HEADER_SIZE;
-
-  // 获取当前页面中元组的数量
-  auto GetTupleCount() const -> int32_t { return *reinterpret_cast<const int32_t *>(this); }
-
-  // 设置当前页面中元组的数量
-  auto SetTupleCount(int32_t count) -> void { *reinterpret_cast<int32_t *>(this) = count; }
-
-  // 写入页面
-  auto WriteTuple(const Tuple &tuple, size_t tuple_size, size_t slot_idx) -> bool {
-    if (tuple_size < sizeof(uint32_t) || tuple.GetLength() > tuple_size - sizeof(uint32_t)) {
-      throw ExecutionException("serialized sort tuple exceeds its schema-derived slot");
-    }
-    size_t offset = slot_idx * tuple_size;
-    // 检查是否有足够的空间写入元组
-    if (offset + tuple_size > DATA_SIZE) {
-      return false;
-    }
-    // 计算写入位置
-    auto *data_ptr = reinterpret_cast<char *>(this) + HEADER_SIZE + offset;
-    // 将元组数据写入页面
-    tuple.SerializeTo(data_ptr);
-    return true;
-  }
-
-  // 读取页面
-  auto ReadTuple(size_t tuple_size, size_t slot_idx) const -> Tuple {
-    size_t offset = slot_idx * tuple_size;
-    // 计算读取位置
-    auto *data_ptr = reinterpret_cast<const char *>(this) + HEADER_SIZE + offset;
-    // 从页面中反序列化出元组
-    Tuple t;
-    t.DeserializeFrom(data_ptr);
-    return t;
-  }
-
- private:
-  /**
-   * TODO: Define the private members. You may want to have some necessary metadata for
-   * the sort page before the start of the actual data.
-   */
-};
-
-/**
- * A data structure that holds the sorted tuples as a run during external merge sort.
- * Tuples might be stored in multiple pages, and tuples are ordered both within one page
- * and across pages.
- *表示一组有序的磁盘页面数据（run），这些页面存储了外部归并排序过程中排序后的元组。
- *同时提供了在这些数据上进行迭代的功能。
- */
-class MergeSortRun {
- public:
-  MergeSortRun() = default;
-  MergeSortRun(std::vector<page_id_t> pages, size_t tuple_size, BufferPoolManager *bpm)
-      : pages_(std::move(pages)), tuple_size_(tuple_size), bpm_(bpm) {}
-
-  auto GetPageCount() -> size_t { return pages_.size(); }
-
-  // 封装DeletePage逻辑，删除该run所包含的所有页面
-  void DeletePages() {
-    for (auto page_id : pages_) {
-      bpm_->DeletePage(page_id);
-    }
-    pages_.clear();
-  }
-
-  /** Iterator for iterating on the sorted tuples in one run. */
-  // 因为run的数据分散在多个磁盘页面中，用Iterator来实现对这些数据的迭代访问
-  class Iterator {
-    friend class MergeSortRun;
-
-   public:
-    Iterator() = default;
-
-    /**
-     * Advance the iterator to the next tuple. If the current sort page is exhausted, move to the
-     * next sort page.
-     *
-     * TODO: Implement this method.
-     */
-    auto operator++() -> Iterator &;
-
-    /**
-     * Dereference the iterator to get the current tuple in the sorted run that the iterator is
-     * pointing to.
-     *
-     * TODO: Implement this method.
-     */
-    auto operator*() -> Tuple;
-
-    /**
-     * Checks whether two iterators are pointing to the same tuple in the same sorted run.
-     *
-     * TODO: Implement this method.
-     */
-    auto operator==(const Iterator &other) const -> bool;
-
-    /**
-     * Checks whether two iterators are pointing to different tuples in a sorted run or iterating
-     * on different sorted runs.
-     *
-     * TODO: Implement this method.
-     */
-    auto operator!=(const Iterator &other) const -> bool;
-
-   private:
-    explicit Iterator(const MergeSortRun *run) : run_(run) {}
-
-    /** The sorted run that the iterator is iterating on. */
-    [[maybe_unused]] const MergeSortRun *run_;
-
-    /**
-     * TODO: Add your own private members here. You may want something to record your current
-     * position in the sorted run. Also feel free to add additional constructors to initialize
-     * your private members.
-     */
-    // 记录是第几页
-    size_t page_idx_{0};
-    // 记录是当前页的第几个元组
-    size_t slot_idx_{0};
-    std::optional<ReadPageGuard> page_guard_;
-    const SortPage *sort_page_{nullptr};
-  };
-
-  /**
-   * Get an iterator pointing to the beginning of the sorted run, i.e. the first tuple.
-   *
-   * TODO: Implement this method.
-   */
-  auto Begin() -> Iterator;
-
-  /**
-   * Get an iterator pointing to the end of the sorted run, i.e. the position after the last tuple.
-   *
-   * TODO: Implement this method.
-   */
-  auto End() -> Iterator;
-
- private:
-  /** The page IDs of the sort pages that store the sorted tuples. */
-  std::vector<page_id_t> pages_;
-  size_t tuple_size_;
-  /**
-   * The buffer pool manager used to read sort pages. The buffer pool manager is responsible for
-   * deleting the sort pages when they are no longer needed.
-   */
-  [[maybe_unused]] BufferPoolManager *bpm_;
-};
-
-/**
- * ExternalMergeSortExecutor executes an external merge sort.
- *
- * In Fall 2024, only 2-way external merge sort is required.
+ * ExternalMergeSortExecutor executes an external merge sort using bounded memory
+ * and unlinked node-local temporary files (never allocating persistent BPM pages).
  */
 template <size_t K>
 class ExternalMergeSortExecutor : public AbstractExecutor {
@@ -224,26 +53,100 @@ class ExternalMergeSortExecutor : public AbstractExecutor {
   /** @return The output schema for the external merge sort */
   auto GetOutputSchema() const -> const Schema & override { return plan_->OutputSchema(); }
 
+  /** Peak active temporary spill bytes observed during the most recent Init()/Next() lifecycle (for testing/metrics). */
+  auto PeakSpillBytes() const -> uint64_t { return peak_spill_bytes_; }
+
+  /** Number of initial sorted runs flushed to disk during the most recent Init() (0 if in-memory fast path). */
+  auto InitialRunCount() const -> size_t { return initial_run_count_; }
+
+  /** Number of intermediate multi-pass merge rounds executed during the most recent Init(). */
+  auto MergePassCount() const -> size_t { return merge_pass_count_; }
+
  private:
+  class TempSortFile {
+   public:
+    TempSortFile() = default;
+    explicit TempSortFile(int fd) : fd_(fd) {}
+    ~TempSortFile();
+
+    TempSortFile(const TempSortFile &) = delete;
+    auto operator=(const TempSortFile &) -> TempSortFile & = delete;
+
+    TempSortFile(TempSortFile &&other) noexcept;
+    auto operator=(TempSortFile &&other) noexcept -> TempSortFile &;
+
+    static auto Create(const std::filesystem::path &dir) -> TempSortFile;
+
+    auto IsOpen() const -> bool { return fd_ >= 0; }
+    auto Size() const -> uint64_t { return size_; }
+
+    void WriteAll(const void *data, size_t len);
+    void PreadExact(void *data, size_t len, uint64_t offset) const;
+    void Close() noexcept;
+
+   private:
+    int fd_{-1};
+    uint64_t size_{0};
+  };
+
+  struct RunRange {
+    uint64_t offset_{0};
+    uint64_t length_{0};
+  };
+
+  class RunReader {
+   public:
+    RunReader(const TempSortFile *file, RunRange range, size_t buf_bytes);
+
+    auto HasMore() const -> bool { return buf_pos_ < buf_len_ || next_offset_ < end_offset_; }
+    auto NextTuple(Tuple *out) -> bool;
+
+   private:
+    void ReadExact(void *dst, size_t n);
+
+    const TempSortFile *file_{nullptr};
+    uint64_t next_offset_{0};
+    uint64_t end_offset_{0};
+    std::vector<char> buf_;
+    size_t buf_pos_{0};
+    size_t buf_len_{0};
+  };
+
+  struct HeapItem {
+    SortEntry entry_;
+    size_t run_idx_{0};
+  };
+
+  struct HeapCompare {
+    const TupleComparator *cmp_{nullptr};
+    auto operator()(const HeapItem &a, const HeapItem &b) const -> bool { return (*cmp_)(b.entry_, a.entry_); }
+  };
+
+  void ResetState() noexcept;
+
   /** The sort plan node to be executed */
   const SortPlanNode *plan_;
 
   /** Compares tuples based on the order-bys */
   TupleComparator cmp_;
 
-  /** TODO: You will want to add your own private members here. */
   std::unique_ptr<AbstractExecutor> child_executor_;
 
-  // tuple长度
-  size_t tuple_size_;
+  // In-memory fast path state (used when all input fits in memory_budget_bytes_).
+  std::vector<Tuple> in_memory_tuples_;
+  size_t in_memory_idx_{0};
 
-  // 存储当前有序的runs
-  std::vector<MergeSortRun> sorted_runs_;
-  std::optional<MergeSortRun::Iterator> current_iterator_;
+  // Spilled streaming K-way merge state.
+  TempSortFile active_file_;
+  std::vector<RunRange> runs_;
+  std::vector<RunReader> readers_;
+  std::vector<HeapItem> merge_heap_;
+  uint64_t active_spill_bytes_{0};
 
-  void GenerateRun(const std::vector<SortEntry> &run, std::vector<page_id_t> &pages);
-
-  auto MergeRuns() -> std::optional<MergeSortRun>;
+  // Diagnostics / test inspection counters.
+  uint64_t peak_spill_bytes_{0};
+  size_t initial_run_count_{0};
+  size_t merge_pass_count_{0};
 };
 
 }  // namespace bustub

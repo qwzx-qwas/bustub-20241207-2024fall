@@ -12,7 +12,10 @@
 
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
 #include <deque>
+#include <filesystem>
 #include <memory>
 #include <unordered_set>
 #include <utility>
@@ -26,6 +29,19 @@
 
 namespace bustub {
 class AbstractExecutor;
+
+/**
+ * Per-query configuration for local-spill external merge sort.
+ */
+struct SortOptions {
+  /** Directory for unlinked temporary sort files; empty falls back to std::filesystem::temp_directory_path(). */
+  std::filesystem::path temp_dir_{};
+  /** Soft in-memory run & merge read-buffer budget in bytes. */
+  size_t memory_budget_bytes_{4UL * 1024 * 1024};
+  /** Hard cap on currently active temporary spill file bytes. */
+  uint64_t max_spill_bytes_{256ULL * 1024 * 1024};
+};
+
 /**
  * ExecutorContext stores all the context necessary to run an executor.
  * ExecutorContext 存储运行执行器所需的所有上下文。
@@ -105,6 +121,10 @@ class ExecutorContext {
   /** 截至 2023 年秋季，不应使用此函数。 */
   auto IsDelete() const -> bool { return is_delete_; }
 
+  auto GetSortOptions() const -> const SortOptions & { return sort_options_; }
+
+  void SetSortOptions(SortOptions options) { sort_options_ = std::move(options); }
+
  private:
   /** The transaction context associated with this executor context */
   /** 与此执行器上下文关联的事务上下文 */
@@ -128,6 +148,7 @@ class ExecutorContext {
   /** 与此执行器上下文关联的检查选项集合 */
   std::shared_ptr<CheckOptions> check_options_;
   bool is_delete_;
+  SortOptions sort_options_{};
 };
 
 }  // namespace bustub
