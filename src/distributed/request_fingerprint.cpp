@@ -25,6 +25,13 @@ constexpr std::array<std::byte, 24> WRITE_INTENT_DOMAIN{
     std::byte{'I'}, std::byte{'N'}, std::byte{'T'}, std::byte{'E'}, std::byte{'N'}, std::byte{'T'}};
 constexpr uint32_t WRITE_SQL_OPERATION = 1;
 
+void WriteBigEndianU32(std::byte *dst, uint32_t value) {
+  dst[0] = static_cast<std::byte>((value >> 24U) & 0xffU);
+  dst[1] = static_cast<std::byte>((value >> 16U) & 0xffU);
+  dst[2] = static_cast<std::byte>((value >> 8U) & 0xffU);
+  dst[3] = static_cast<std::byte>(value & 0xffU);
+}
+
 static_assert(RequestFingerprintCodec::DIGEST_BYTES == Sha256Digest{}.size());
 
 }  // namespace
@@ -67,13 +74,18 @@ auto ComputeWriteIntentFingerprintV1(std::string_view sql) -> RequestFingerprint
     throw std::length_error("write intent SQL exceeds the fingerprint boundary");
   }
 
-  ByteWriter preimage;
-  preimage.PutBytes(WRITE_INTENT_DOMAIN.data(), WRITE_INTENT_DOMAIN.size());
-  preimage.PutU32(RequestFingerprintCodec::FORMAT_VERSION);
-  preimage.PutU32(WRITE_SQL_OPERATION);
-  preimage.PutU32(static_cast<uint32_t>(sql.size()));
-  preimage.PutBytes(sql.data(), sql.size());
-  return {RequestFingerprintV1::FORMAT_VERSION, Sha256(preimage.Data())};
+  // Stream the 36-byte big-endian header and raw SQL directly into SHA-256 without copying SQL bytes.
+  std::array<std::byte, WRITE_INTENT_DOMAIN.size() + 3 * sizeof(uint32_t)> header{};
+  std::copy(WRITE_INTENT_DOMAIN.begin(), WRITE_INTENT_DOMAIN.end(), header.begin());
+  WriteBigEndianU32(header.data() + WRITE_INTENT_DOMAIN.size(), RequestFingerprintCodec::FORMAT_VERSION);
+  WriteBigEndianU32(header.data() + WRITE_INTENT_DOMAIN.size() + sizeof(uint32_t), WRITE_SQL_OPERATION);
+  WriteBigEndianU32(header.data() + WRITE_INTENT_DOMAIN.size() + 2 * sizeof(uint32_t),
+                    static_cast<uint32_t>(sql.size()));
+
+  Sha256Hasher hasher;
+  hasher.Update(header.data(), header.size());
+  hasher.Update(sql.data(), sql.size());
+  return {RequestFingerprintV1::FORMAT_VERSION, hasher.Finalize()};
 }
 
 }  // namespace bustub

@@ -8,6 +8,7 @@
 
 #include "common/sha256.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -91,46 +92,80 @@ void Transform(const std::byte *block, std::array<uint32_t, 8> *state) {
 
 }  // namespace
 
-auto Sha256(const std::byte *data, size_t size) -> Sha256Digest {
-  if (data == nullptr && size != 0) {
+void Sha256Hasher::Update(const void *raw_data, size_t size) {
+  if (finalized_) {
+    throw std::logic_error("SHA-256 hasher already finalized");
+  }
+  if (raw_data == nullptr && size != 0) {
     throw std::invalid_argument("SHA-256 input pointer is null");
   }
-  if (size > std::numeric_limits<uint64_t>::max() / 8U) {
+  constexpr uint64_t MAX_BYTES = std::numeric_limits<uint64_t>::max() / 8U;
+  if (size > MAX_BYTES || total_bytes_ > MAX_BYTES - static_cast<uint64_t>(size)) {
     throw std::length_error("SHA-256 input exceeds the FIPS 180-4 length field");
   }
+  if (size == 0) {
+    return;
+  }
 
-  std::array<uint32_t, 8> state{0x6a09e667U, 0xbb67ae85U, 0x3c6ef372U, 0xa54ff53aU,
-                                0x510e527fU, 0x9b05688cU, 0x1f83d9abU, 0x5be0cd19U};
+  const auto *data = static_cast<const std::byte *>(raw_data);
+  total_bytes_ += static_cast<uint64_t>(size);
   size_t offset = 0;
+  if (buffered_ != 0) {
+    const size_t fill = std::min(BLOCK_BYTES - buffered_, size);
+    std::memcpy(buffer_.data() + buffered_, data, fill);
+    buffered_ += fill;
+    offset += fill;
+    if (buffered_ == BLOCK_BYTES) {
+      Transform(buffer_.data(), &state_);
+      buffered_ = 0;
+    }
+  }
   while (size - offset >= SHA256_BLOCK_BYTES) {
-    Transform(data + offset, &state);
+    Transform(data + offset, &state_);
     offset += SHA256_BLOCK_BYTES;
   }
+  const size_t remaining = size - offset;
+  if (remaining != 0) {
+    std::memcpy(buffer_.data(), data + offset, remaining);
+    buffered_ = remaining;
+  }
+}
+
+auto Sha256Hasher::Finalize() -> Sha256Digest {
+  if (finalized_) {
+    throw std::logic_error("SHA-256 hasher already finalized");
+  }
+  finalized_ = true;
 
   std::array<std::byte, SHA256_BLOCK_BYTES * 2> tail{};
-  const auto remaining = size - offset;
-  if (remaining != 0) {
-    std::memcpy(tail.data(), data + offset, remaining);
+  if (buffered_ != 0) {
+    std::memcpy(tail.data(), buffer_.data(), buffered_);
   }
-  tail[remaining] = std::byte{0x80};
-  const size_t padded_size = remaining < 56 ? SHA256_BLOCK_BYTES : SHA256_BLOCK_BYTES * 2;
-  const auto bit_length = static_cast<uint64_t>(size) * 8U;
+  tail[buffered_] = std::byte{0x80};
+  const size_t padded_size = buffered_ < 56 ? SHA256_BLOCK_BYTES : SHA256_BLOCK_BYTES * 2;
+  const auto bit_length = total_bytes_ * 8U;
   for (size_t index = 0; index < sizeof(uint64_t); index++) {
     tail[padded_size - 1 - index] = static_cast<std::byte>((bit_length >> (index * 8U)) & 0xffU);
   }
-  Transform(tail.data(), &state);
+  Transform(tail.data(), &state_);
   if (padded_size == SHA256_BLOCK_BYTES * 2) {
-    Transform(tail.data() + SHA256_BLOCK_BYTES, &state);
+    Transform(tail.data() + SHA256_BLOCK_BYTES, &state_);
   }
 
   Sha256Digest digest{};
-  for (size_t word = 0; word < state.size(); word++) {
+  for (size_t word = 0; word < state_.size(); word++) {
     for (size_t byte = 0; byte < sizeof(uint32_t); byte++) {
       digest[word * sizeof(uint32_t) + byte] =
-          static_cast<std::byte>((state[word] >> ((sizeof(uint32_t) - 1 - byte) * 8U)) & 0xffU);
+          static_cast<std::byte>((state_[word] >> ((sizeof(uint32_t) - 1 - byte) * 8U)) & 0xffU);
     }
   }
   return digest;
+}
+
+auto Sha256(const std::byte *data, size_t size) -> Sha256Digest {
+  Sha256Hasher hasher;
+  hasher.Update(data, size);
+  return hasher.Finalize();
 }
 
 auto Sha256(const std::vector<std::byte> &data) -> Sha256Digest { return Sha256(data.data(), data.size()); }

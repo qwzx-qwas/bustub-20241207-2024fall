@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "distributed/request_fingerprint.h"
+#include "common/byte_codec.h"
 #include "common/sha256.h"
 
 #include <array>        // NOLINT(build/include_order)
@@ -122,6 +123,63 @@ TEST(RequestFingerprintTest, RejectsInvalidVersionLengthAndPayloadSize) {
   EXPECT_THROW(ComputeWriteIntentFingerprintV1(""), std::runtime_error);
   const std::string oversized(RequestFingerprintCodec::MAX_WRITE_PAYLOAD_BYTES + 1, 'x');
   EXPECT_THROW(ComputeWriteIntentFingerprintV1(oversized), std::length_error);
+}
+
+TEST(Sha256Test, StreamingMatchesOneShotAcrossChunkBoundaries) {
+  for (const size_t total_len : {0U, 1U, 55U, 56U, 63U, 64U, 65U, 127U, 128U, 1000U}) {
+    std::vector<std::byte> payload(total_len);
+    for (size_t i = 0; i < total_len; ++i) {
+      payload[i] = static_cast<std::byte>((i * 31U + 7U) & 0xffU);
+    }
+    const auto expected = Sha256(payload);
+    for (const size_t step : {1U, 3U, 7U, 17U, 63U, 64U, 65U, 131U}) {
+      Sha256Hasher hasher;
+      hasher.Update(nullptr, 0);
+      for (size_t off = 0; off < payload.size(); off += step) {
+        const size_t take = std::min(step, payload.size() - off);
+        hasher.Update(payload.data() + off, take);
+      }
+      hasher.Update(nullptr, 0);
+      EXPECT_EQ(hasher.Finalize(), expected) << "total_len=" << total_len << " step=" << step;
+    }
+  }
+
+  // NIST 1,000,000 'a' vector streamed in non-block-aligned chunks.
+  const std::string chunk(37, 'a');
+  Sha256Hasher nist;
+  size_t fed = 0;
+  while (fed < 1000000U) {
+    const size_t take = std::min(chunk.size(), 1000000U - fed);
+    nist.Update(chunk.data(), take);
+    fed += take;
+  }
+  EXPECT_EQ(Hex(nist.Finalize()), "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+  EXPECT_THROW(nist.Update(chunk.data(), 1), std::logic_error);
+  EXPECT_THROW((void)nist.Finalize(), std::logic_error);
+
+  Sha256Hasher null_check;
+  EXPECT_THROW(null_check.Update(nullptr, 1), std::invalid_argument);
+}
+
+TEST(RequestFingerprintTest, StreamingMatchesContiguousPreimageAcrossBoundariesAndLargeSql) {
+  constexpr std::string_view domain = "BUSTUB_RAFT_WRITE_INTENT";
+  for (const size_t len : {size_t{1}, size_t{19}, size_t{20}, size_t{27}, size_t{28}, size_t{29}, size_t{64},
+                           size_t{92}, size_t{93}, size_t{256}, size_t{2U * 1024U * 1024U}}) {
+    std::string sql(len, ' ');
+    for (size_t i = 0; i < len; ++i) {
+      sql[i] = static_cast<char>('a' + (i % 26));
+    }
+    ByteWriter preimage;
+    preimage.PutBytes(domain.data(), domain.size());
+    preimage.PutU32(RequestFingerprintCodec::FORMAT_VERSION);
+    preimage.PutU32(1U);
+    preimage.PutU32(static_cast<uint32_t>(sql.size()));
+    preimage.PutBytes(sql.data(), sql.size());
+
+    const auto streamed = ComputeWriteIntentFingerprintV1(sql);
+    EXPECT_EQ(streamed.format_version_, RequestFingerprintV1::FORMAT_VERSION);
+    EXPECT_EQ(streamed.digest_, Sha256(preimage.Data())) << "sql.size=" << len;
+  }
 }
 
 }  // namespace
