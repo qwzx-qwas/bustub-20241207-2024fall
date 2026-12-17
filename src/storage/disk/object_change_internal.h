@@ -78,9 +78,12 @@ struct ObjectMappingAccess {
                       const std::vector<std::vector<std::byte>> &payloads, bool preflight) -> PreparedObjectChange;
 
  public:
+  static auto PendingSummary(const ObjectMappingSnapshot &base) -> MetadataPayloadSummary;
   static auto Pending(const ObjectMappingSnapshot &base, size_t limit) -> std::vector<DeferredTarget>;
   static auto Complete(ObjectMappingStore &store, const ObjectMappingSnapshot &base, const DeferredTarget &task)
       -> JournalResult;
+  static auto CompleteBatch(ObjectMappingStore &store, const ObjectMappingSnapshot &base,
+                            const std::vector<DeferredTarget> &tasks, size_t begin, size_t count) -> JournalResult;
   static auto ReadPayload(ObjectMappingStore &store, const JournalPayload &payload, IOReadBudget &budget,
                           std::function<void(const IOBatchResult &)> complete, std::function<void()> ready)
       -> JournalPayloadRead;

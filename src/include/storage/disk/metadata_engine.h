@@ -123,6 +123,10 @@ struct MetadataCheckpointResult {
 struct MetadataCacheStatus {
   uint64_t descriptors_, live_bodies_, loads_, evictions_;
 };
+struct MetadataPayloadSummary {
+  size_t count_{0};
+  uint64_t bytes_{0};
+};
 struct MetadataVersion;
 
 /** Immutable committed view. Concurrent queries require the original engine to
@@ -140,6 +144,7 @@ class MetadataSnapshot {
   /** Greatest key <= upper in this immutable view; may belong to another prefix. */
   auto GetFloor(const MetadataKey &upper) const -> std::optional<MetadataEntry>;
   auto Payload(const MetadataKey &key) const -> std::optional<JournalPayload>;
+  auto PayloadSummary() const -> MetadataPayloadSummary;
 
  private:
   friend class MetadataEngine;

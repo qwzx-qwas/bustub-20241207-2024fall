@@ -180,6 +180,7 @@ struct ObjectTransactionPipeline::Impl {
     std::list<std::shared_ptr<ObjectTransactionData>> pending_;
     std::shared_ptr<ObjectTransactionData> commit_;
     bool deferred_notified_{true};
+    bool deferred_urgent_{true};
     bool store_requested_{false};
     bool accepting_{true}, coordinator_done_{false}, notified_{false};
     std::exception_ptr error_;
@@ -403,9 +404,12 @@ struct ObjectTransactionPipeline::Impl {
       }
     }
     if (needs_deferred) {
-      const auto pending = ObjectMappingAccess::Pending(*task.view_, options_.deferred_pending_tasks_ + 1);
-      pending_tasks = pending.size();
-      for (const auto &p : pending) pending_bytes += p.payload_.ref_.bytes_ - 4;
+      const auto pending = ObjectMappingAccess::PendingSummary(*task.view_);
+      pending_tasks = pending.count_;
+      pending_bytes = pending.bytes_;
+      if (pending_tasks >= options_.deferred_pending_tasks_ || pending_bytes >= options_.deferred_pending_bytes_) {
+        WakeDeferredUrgent();
+      }
     }
     for (size_t i = 0; i < task.changes_.size(); ++i) {
       auto &change = task.changes_[i];
@@ -644,21 +648,23 @@ struct ObjectTransactionPipeline::Impl {
           if (!task->write_.durable_) {
             throw std::logic_error("metadata commit requires completed data dependencies");
           }
+          const bool has_deferred = std::any_of(task->changes_.begin(), task->changes_.end(),
+                                                [](const auto &c) { return c.deferred_; });
+          size_t view_conflicts = 0;
           for (;;) {
             try {
               const auto base = mapping_.Read();
-              if (std::any_of(task->changes_.begin(), task->changes_.end(),
-                              [](const auto &c) { return c.deferred_; })) {
-                auto pending = ObjectMappingAccess::Pending(base, options_.deferred_pending_tasks_ + 1);
-                uint64_t bytes = 0;
-                size_t count = pending.size();
-                for (const auto &p : pending) bytes += p.payload_.ref_.bytes_ - 4;
+              if (has_deferred) {
+                const auto pending = ObjectMappingAccess::PendingSummary(base);
+                uint64_t bytes = pending.bytes_;
+                size_t count = pending.count_;
                 for (const auto &c : task->changes_)
                   if (c.deferred_) {
                     count += c.extents_.size();
                     bytes += c.length_;
                   }
                 if (count > options_.deferred_pending_tasks_ || bytes > options_.deferred_pending_bytes_) {
+                  WakeDeferredUrgent();
                   disposition = ObjectTransactionDisposition::Yielded;
                   throw MetadataError(MetadataErrorCode::ResourceUnavailable, "Deferred backlog admission exceeded");
                 }
@@ -685,6 +691,9 @@ struct ObjectTransactionPipeline::Impl {
                 disposition = ObjectTransactionDisposition::Yielded;
                 throw MetadataError(MetadataErrorCode::NotReady, "object transaction closed before metadata admission");
               }
+              if (++view_conflicts == 1) {
+                continue;
+              }
               state_->changed_.wait_for(lock, options_.retry_interval_, [&] {
                 return state_->error_ || !state_->accepting_ || task->cancelled_.load();
               });
@@ -696,6 +705,7 @@ struct ObjectTransactionPipeline::Impl {
               // Close also stops periodic maintenance before draining it. Help
               // the existing B writer make one bounded batch of progress here,
               // without moving periodic GC/checkpoint into the commit role.
+              WakeDeferredUrgent();
               struct MetadataWaitGuard {
                 std::atomic<bool> &flag_;
                 explicit MetadataWaitGuard(std::atomic<bool> &flag) : flag_(flag) { flag_.store(true); }
@@ -748,13 +758,25 @@ struct ObjectTransactionPipeline::Impl {
             RecordError(result.error_);
           }
         }
+        const bool notify_deferred =
+            disposition == ObjectTransactionDisposition::Durable &&
+            std::any_of(task->changes_.begin(), task->changes_.end(), [](const auto &c) { return c.deferred_; });
+        bool urgent_deferred = false;
+        if (notify_deferred) {
+          const auto pending = ObjectMappingAccess::PendingSummary(mapping_.Read());
+          urgent_deferred =
+              pending.count_ >= DeferredBatchTaskLimit() || pending.bytes_ >= DeferredBatchByteLimit();
+        }
         // The allocator retains uncertainty internally. A successful reservation
         // no longer needs its temporary ticket; result observers hold no IO slots.
         task->write_ = {};
         task->Finish(std::move(result), disposition);
         {
           std::lock_guard<std::mutex> lock(state_->mutex_);
-          state_->deferred_notified_ = true;
+          if (notify_deferred) {
+            state_->deferred_notified_ = true;
+            if (urgent_deferred) state_->deferred_urgent_ = true;
+          }
           state_->commit_.reset();
           state_->notified_ = true;
           state_->changed_.notify_all();
@@ -903,9 +925,11 @@ struct ObjectTransactionPipeline::Impl {
           }
           if (IsTransientStorageBusy(err)) {
             // Keep the checkpoint due. Optional work still gets a bounded turn.
+            WakeDeferredUrgent();
             reclaim = {};
             group_end = next;
           } else if (IsTransientSpaceError(err)) {
+            WakeDeferredUrgent();
             reclaim = {};
             group_end = next;
             metadata_retry_after = std::chrono::steady_clock::now() + cooldown;
@@ -967,12 +991,31 @@ struct ObjectTransactionPipeline::Impl {
       }
     }
   }
+  auto DeferredBatchTaskLimit() const -> size_t {
+    if (options_.deferred_pending_tasks_ == 0) return 16;
+    return std::min<size_t>(16, std::max<size_t>(1, options_.deferred_pending_tasks_ / 4));
+  }
+  auto DeferredBatchByteLimit() const -> uint64_t {
+    if (options_.deferred_pending_bytes_ == 0) return 256 * 1024;
+    return std::min<uint64_t>(256 * 1024, std::max<uint64_t>(unit_, options_.deferred_pending_bytes_ / 4));
+  }
+  void WakeDeferredUrgent() {
+    std::lock_guard<std::mutex> lock(state_->mutex_);
+    state_->deferred_notified_ = true;
+    state_->deferred_urgent_ = true;
+    state_->changed_.notify_all();
+  }
   void DeferredLoop() {
     ProgressWork progress(true);
+    const auto batch_tasks = DeferredBatchTaskLimit();
+    const auto batch_bytes = DeferredBatchByteLimit();
+    constexpr auto kDeferredLinger = std::chrono::milliseconds(50);
     for (;;) {
       {
         std::unique_lock<std::mutex> lock(state_->mutex_);
-        state_->changed_.wait(lock, [&] { return state_->deferred_notified_ || !state_->accepting_ || state_->error_; });
+        state_->changed_.wait(lock, [&] {
+          return state_->deferred_notified_ || state_->deferred_urgent_ || !state_->accepting_ || state_->error_;
+        });
         if (!state_->accepting_ || state_->error_) return;
         state_->deferred_notified_ = false;
       }
@@ -982,48 +1025,165 @@ struct ObjectTransactionPipeline::Impl {
             std::lock_guard<std::mutex> lock(state_->mutex_);
             if (!state_->accepting_ || state_->error_) return;
           }
-          const auto tasks = ObjectMappingAccess::Pending(mapping_.Read(), 1);
-          if (tasks.empty()) break;
-          const auto &task = tasks.front();
-          if (!memory_->Reserve(task.payload_.ref_.bytes_, true)) {
-            RetryDeferred();
+          const auto summary = ObjectMappingAccess::PendingSummary(mapping_.Read());
+          if (summary.count_ == 0) {
+            std::lock_guard<std::mutex> lock(state_->mutex_);
+            state_->deferred_urgent_ = false;
             break;
           }
+          if (summary.count_ < batch_tasks && summary.bytes_ < batch_bytes) {
+            std::unique_lock<std::mutex> lock(state_->mutex_);
+            if (!state_->deferred_urgent_) {
+              const auto deadline = std::chrono::steady_clock::now() + kDeferredLinger;
+              state_->changed_.wait_until(lock, deadline, [&] {
+                return !state_->accepting_ || state_->error_ || state_->deferred_urgent_;
+              });
+              if (!state_->accepting_ || state_->error_) return;
+            }
+          }
           {
-            ResourceCharge memory(memory_, task.payload_.ref_.bytes_, true);
-            std::vector<std::byte> body;
+            std::lock_guard<std::mutex> lock(state_->mutex_);
+            state_->deferred_urgent_ = false;
+          }
+          auto tasks = ObjectMappingAccess::Pending(mapping_.Read(), batch_tasks);
+          if (tasks.empty()) break;
+          const auto io_budget = io_.DeferredBatchBudget();
+          std::vector<DeferredTarget> batch;
+          batch.reserve(tasks.size());
+          {
+            std::vector<ResourceCharge> charges;
+            charges.reserve(tasks.size());
+            uint64_t total_write_bytes = 0;
+            uint64_t total_io_buf = 0;
+            for (size_t i = 0; i < tasks.size(); ++i) {
+              const auto &task = tasks[i];
+              if (i > 0) {
+                if (batch.size() >= io_budget.max_operations_) break;
+                if (task.capacity_ > io_budget.max_write_bytes_ ||
+                    task.capacity_ > io_budget.max_write_bytes_ - total_write_bytes) {
+                  break;
+                }
+                if (task.capacity_ > io_budget.max_buffer_bytes_ ||
+                    io_budget.alignment_padding_ > io_budget.max_buffer_bytes_ - task.capacity_ ||
+                    task.capacity_ + io_budget.alignment_padding_ > io_budget.max_buffer_bytes_ - total_io_buf) {
+                  break;
+                }
+              }
+              if (!memory_->Reserve(task.payload_.ref_.bytes_, true)) {
+                if (i == 0) {
+                  RetryDeferred();
+                  batch.clear();
+                }
+                break;
+              }
+              charges.emplace_back(memory_, task.payload_.ref_.bytes_, true);
+              batch.push_back(task);
+              total_write_bytes += task.capacity_;
+              total_io_buf += task.capacity_ + io_budget.alignment_padding_;
+            }
+            if (batch.empty()) break;
+            std::vector<std::vector<std::byte>> bodies;
+            bodies.reserve(batch.size());
             {
-              IOReadBudget budget;
-              auto read = ObjectMappingAccess::ReadPayload(mapping_, task.payload_, budget, {}, {});
-              read.Wait();
-              body = DecodeMetadataPayload(read);
+              IOReadBudget read_budget;
+              std::vector<JournalPayloadRead> reads;
+              reads.reserve(batch.size());
+              for (size_t i = 0; i < batch.size(); ++i) {
+                try {
+                  reads.push_back(ObjectMappingAccess::ReadPayload(mapping_, batch[i].payload_, read_budget, {}, {}));
+                } catch (const ObjectIOBusy &) {
+                  if (i == 0) throw;
+                  batch.resize(i);
+                  charges.resize(i);
+                  break;
+                } catch (const MetadataError &e) {
+                  if (i == 0 || e.Code() != MetadataErrorCode::ResourceUnavailable) throw;
+                  batch.resize(i);
+                  charges.resize(i);
+                  break;
+                } catch (const JournalError &e) {
+                  if (i == 0 || (e.Code() != JournalErrorCode::ResourceUnavailable &&
+                                 e.Code() != JournalErrorCode::RequestTooLarge)) {
+                    throw;
+                  }
+                  batch.resize(i);
+                  charges.resize(i);
+                  break;
+                }
+              }
+              for (auto &read : reads) {
+                read.Wait();
+                bodies.push_back(DecodeMetadataPayload(read));
+              }
             }
             // Release Journal read buffers before acquiring the Data batch.
-            auto batch = io_.WriteDeferred(task, body);
-            batch.Wait();
-            CommonDataWrite done;
-            done.batch_.emplace(std::move(batch));
-            io_.FinishCommon(&done);
+            for (;;) {
+              try {
+                auto io_batch = io_.WriteDeferredBatch(batch, bodies);
+                io_batch.Wait();
+                CommonDataWrite done;
+                done.batch_.emplace(std::move(io_batch));
+                io_.FinishCommon(&done);
+                break;
+              } catch (const ObjectIOBusy &) {
+                if (batch.size() > 1) {
+                  batch.resize(batch.size() / 2);
+                  bodies.resize(batch.size());
+                  charges.resize(batch.size());
+                  continue;
+                }
+                throw;
+              } catch (const MetadataCommitBusy &) {
+                if (batch.size() > 1) {
+                  batch.resize(batch.size() / 2);
+                  bodies.resize(batch.size());
+                  charges.resize(batch.size());
+                  continue;
+                }
+                throw;
+              }
+            }
           }
           // Data is durable. Completion metadata needs neither the decoded
-          // body nor its credits; retaining them here can block its own retry.
-          for (;;) {
+          // bodies nor their credits; retaining them here can block its own retry.
+          size_t completed = 0;
+          size_t chunk = batch.size();
+          while (completed < batch.size()) {
             {
               std::lock_guard<std::mutex> lock(state_->mutex_);
               if (!state_->accepting_ || state_->error_) return;
             }
+            chunk = std::min(chunk, batch.size() - completed);
             try {
-              const auto result = ObjectMappingAccess::Complete(mapping_, mapping_.Read(), task);
+              const auto result = ObjectMappingAccess::CompleteBatch(mapping_, mapping_.Read(), batch, completed, chunk);
               if (result.outcome_ != JournalOutcome::Durable) std::rethrow_exception(result.error_);
-              break;
+              completed += chunk;
+              continue;
             } catch (const MetadataViewConflict &) {
               continue;  // Recheck error/close above; never repeat accepted device IO.
             } catch (const MetadataCommitBusy &) {
               // Wait below, without repeating accepted device IO.
             } catch (const MetadataError &e) {
+              if (chunk > 1 && e.Code() == MetadataErrorCode::ResourceUnavailable) {
+                chunk /= 2;
+                continue;
+              }
               if (e.Code() != MetadataErrorCode::ResourceUnavailable || !e.IsTransientSpace()) throw;
               // The Data write is already durable. Wait only for completion
               // metadata; pressure is not corruption or permission to drop it.
+            } catch (const JournalError &e) {
+              if (chunk > 1 && (e.Code() == JournalErrorCode::RequestTooLarge ||
+                                e.Code() == JournalErrorCode::ResourceUnavailable)) {
+                chunk /= 2;
+                continue;
+              }
+              throw;
+            } catch (const std::invalid_argument &) {
+              if (chunk > 1) {
+                chunk /= 2;
+                continue;
+              }
+              throw;
             }
             RetryDeferred();
             std::lock_guard<std::mutex> lock(state_->mutex_);
@@ -1056,6 +1216,7 @@ struct ObjectTransactionPipeline::Impl {
     std::unique_lock<std::mutex> lock(state_->mutex_);
     state_->changed_.wait_for(lock, options_.retry_interval_, [&] { return !state_->accepting_ || state_->error_; });
     state_->deferred_notified_ = true;
+    state_->deferred_urgent_ = true;
   }
   void RecordError(std::exception_ptr error) {
     std::lock_guard<std::mutex> lock(state_->mutex_);

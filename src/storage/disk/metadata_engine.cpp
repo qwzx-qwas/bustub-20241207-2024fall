@@ -219,6 +219,7 @@ struct MetadataVersion {
   std::vector<std::shared_ptr<PageState>> pages_;
   std::shared_ptr<MetadataCache> cache_;
   std::map<PayloadKey, JournalPayload> payloads_;
+  uint64_t payload_bytes_{0};
 };
 
 namespace {
@@ -1908,6 +1909,8 @@ void MetadataEngine::Open() {
         read.Wait();
         DecodeMetadataPayload(read);
         MetadataKey key{entry.key_.category_ & ((uint64_t{1} << 56) - 1), entry.key_.owner_, entry.key_.item_};
+        Require(ref.bytes_ >= 4, "invalid persistent payload byte length");
+        recovered->payload_bytes_ += ref.bytes_ - 4;
         recovered->payloads_.emplace(PayloadIdentity(key), std::move(payload));
         cursor = entry.key_;
         if (++cursor.item_ == 0 && ++cursor.owner_ == 0) ++cursor.category_;
@@ -1993,7 +1996,12 @@ auto MetadataEngine::Commit(const MetadataSnapshot &base, const std::vector<Meta
   for (const auto &payload : payloads) {
     auto key = PayloadStorageKey(payload.key_);
     if (!seen.insert(PayloadIdentity(payload.key_)).second) throw std::invalid_argument("duplicate payload mutation");
-    next->payloads_.erase(PayloadIdentity(payload.key_));
+    if (const auto old = next->payloads_.find(PayloadIdentity(payload.key_)); old != next->payloads_.end()) {
+      Require(old->second.ref_.bytes_ >= 4 && next->payload_bytes_ >= old->second.ref_.bytes_ - 4,
+              "metadata payload byte accounting mismatch");
+      next->payload_bytes_ -= old->second.ref_.bytes_ - 4;
+      next->payloads_.erase(old);
+    }
     if (payload.bytes_) {
       if (payload.bytes_->empty() || payload.bytes_->size() > UINT32_MAX - 4)
         throw std::invalid_argument("invalid payload length");
@@ -2005,6 +2013,7 @@ auto MetadataEngine::Commit(const MetadataSnapshot &base, const std::vector<Meta
       w.PutU32(ref.record_);
       w.PutU32(ref.bytes_);
       updates.push_back({key, w.Take()});
+      next->payload_bytes_ += payload.bytes_->size();
       next->payloads_.emplace(PayloadIdentity(payload.key_), s.journal_.RetainPayload(ref));
     } else {
       updates.push_back({key, std::nullopt});
@@ -2040,6 +2049,9 @@ auto MetadataSnapshot::Payload(const MetadataKey &key) const -> std::optional<Jo
   MetadataCache::Call call(*version_->cache_);
   const auto found = version_->payloads_.find(PayloadIdentity(key));
   return found == version_->payloads_.end() ? std::nullopt : std::optional<JournalPayload>(found->second);
+}
+auto MetadataSnapshot::PayloadSummary() const -> MetadataPayloadSummary {
+  return {version_->payloads_.size(), version_->payload_bytes_};
 }
 auto MetadataEngine::ReadPayload(const JournalPayload &payload, IOReadBudget &budget,
                                  std::function<void(const IOBatchResult &)> complete, std::function<void()> ready)

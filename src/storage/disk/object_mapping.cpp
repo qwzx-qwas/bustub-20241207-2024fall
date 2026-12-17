@@ -696,6 +696,9 @@ auto ObjectMappingAccess::ReadPayload(ObjectMappingStore &store, const JournalPa
     throw;
   }
 }
+auto ObjectMappingAccess::PendingSummary(const ObjectMappingSnapshot &base) -> MetadataPayloadSummary {
+  return base.base_.PayloadSummary();
+}
 auto ObjectMappingAccess::Pending(const ObjectMappingSnapshot &base, size_t limit) -> std::vector<DeferredTarget> {
   std::vector<DeferredTarget> result;
   for (const auto &entry : base.base_.Scan({uint64_t{Deferred} << 56, 0, 0},
@@ -719,6 +722,31 @@ auto ObjectMappingAccess::Complete(ObjectMappingStore &store, const ObjectMappin
   Require(entry && *entry == Encode({task.offset_, task.capacity_}), "Deferred completion changed target identity");
   return s.metadata_.Commit(base.base_, {{key, std::nullopt}},
                             {{{task.object_.space_, task.object_.number_, task.allocation_}, std::nullopt}});
+}
+auto ObjectMappingAccess::CompleteBatch(ObjectMappingStore &store, const ObjectMappingSnapshot &base,
+                                        const std::vector<DeferredTarget> &tasks, size_t begin, size_t count)
+    -> JournalResult {
+  if (count == 0 || begin > tasks.size() || count > tasks.size() - begin) {
+    throw std::invalid_argument("Deferred completion batch range is invalid");
+  }
+  if (count == 1) {
+    return Complete(store, base, tasks[begin]);
+  }
+  auto &s = *store.impl_;
+  s.Check(base);
+  std::vector<MetadataMutation> mutations;
+  std::vector<MetadataPayloadMutation> payloads;
+  mutations.reserve(count);
+  payloads.reserve(count);
+  for (size_t i = begin; i < begin + count; ++i) {
+    const auto &task = tasks[i];
+    const auto key = Key(Deferred, task.object_, task.allocation_);
+    const auto entry = base.base_.Get(key);
+    Require(entry && *entry == Encode({task.offset_, task.capacity_}), "Deferred completion changed target identity");
+    mutations.push_back({key, std::nullopt});
+    payloads.push_back({{task.object_.space_, task.object_.number_, task.allocation_}, std::nullopt});
+  }
+  return s.metadata_.Commit(base.base_, mutations, payloads);
 }
 auto ObjectMappingAccess::Garbage(const ObjectMappingSnapshot &base, MetadataKey cursor) -> ObjectGCPage {
   const uint64_t category = uint64_t{PendingRange} << 56;

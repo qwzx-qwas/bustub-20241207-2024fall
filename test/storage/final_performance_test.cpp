@@ -4656,4 +4656,218 @@ TEST(FinalPerformanceTest, Commit1SparseCaptureBoundingLeasePageAlignedSplitAndC
   }
   storage->Close();
 }
+
+TEST(FinalPerformanceTest, S10BatchedDeferredWriteCompleteAndReopen) {
+  DeviceFixture f;
+  auto options = f.config.deployment_.storage_;
+  const auto unit = options.objects_->allocator_.allocation_bytes_;
+  options.transactions_->deferred_max_bytes_ = unit;
+  options.transactions_->deferred_pending_tasks_ = 64;
+  options.transactions_->deferred_pending_bytes_ = 64 * unit;
+  const ObjectKey k1{1, 101}, k2{1, 102};
+  std::vector<uint8_t> expected1(12 * unit, 0);
+  std::vector<uint8_t> expected2(12 * unit, 0);
+  {
+    BlockDevice device(options.device_path_, options.device_);
+    IOExecutor executor(device, options.io_);
+    BootstrapStore bootstrap(executor);
+    bootstrap.Create(f.config.layout_);
+    bootstrap.Open(options.identity_);
+    MetadataEngine metadata(bootstrap, options.journal_identity_, options.journal_, options.metadata_);
+    metadata.Create();
+    DataAllocator allocator(metadata, options.objects_->allocator_);
+    Durable(allocator.Create());
+    ObjectMappingStore mapping(allocator, options.objects_->mapping_);
+    Durable(mapping.Create());
+    ObjectReferenceManager refs(mapping, options.objects_->references_);
+    RegionManager regions(bootstrap);
+    ObjectIO io(regions, executor, allocator, mapping, refs, options.objects_->max_read_bytes_,
+                options.objects_->max_write_bytes_, options.io_, 0);
+    const auto space = mapping.CreateSpace(mapping.Read());
+    Durable(space.result_);
+    ASSERT_EQ(*space.space_, 1U);
+    Durable(mapping.CreateObject(mapping.Read(), k1, 0, ObjectSizeMode::Variable));
+    Durable(mapping.CreateObject(mapping.Read(), k2, 0, ObjectSizeMode::Variable));
+
+    ObjectTransactionPipeline pipeline(io, mapping, refs, *options.transactions_, {});
+    auto submit_page = [&](ObjectKey key, size_t page_idx, uint8_t tag, std::vector<uint8_t> *model) {
+      std::vector<std::byte> buf(unit, static_cast<std::byte>(tag));
+      buf.front() = static_cast<std::byte>(page_idx);
+      buf.back() = static_cast<std::byte>(tag ^ 0x5AU);
+      ObjectMutation op{ObjectOperation::Write, key, page_idx * unit, ObjectSizeMode::Variable, buf};
+      ObjectTransaction tx{{std::move(op)}, {}};
+      auto sub = pipeline.Submit(tx);
+      ASSERT_EQ(sub.admission_, IOAdmission::Accepted);
+      sub.ticket_->Wait();
+      Durable(sub.ticket_->Result());
+      ASSERT_EQ(sub.ticket_->Disposition(), ObjectTransactionDisposition::Durable);
+      std::memcpy(model->data() + page_idx * unit, buf.data(), unit);
+    };
+
+    // Burst 24 deferred writes (12 per object) so DeferredLoop flushes in batches.
+    for (size_t i = 0; i < 12; ++i) {
+      submit_page(k1, i, static_cast<uint8_t>(0x10 + i), &expected1);
+      submit_page(k2, i, static_cast<uint8_t>(0x40 + i), &expected2);
+    }
+    ASSERT_TRUE(AwaitRetirement([&] { return ObjectMappingAccess::PendingSummary(mapping.Read()).count_ == 0; }));
+    EXPECT_EQ(ObjectMappingAccess::PendingSummary(mapping.Read()).bytes_, 0U);
+    EXPECT_FALSE(pipeline.Error());
+
+    // Second round: in-place PlanReuse deferred overwrites across all 24 pages.
+    for (size_t i = 0; i < 12; ++i) {
+      submit_page(k1, i, static_cast<uint8_t>(0x80 + i), &expected1);
+      submit_page(k2, i, static_cast<uint8_t>(0xB0 + i), &expected2);
+    }
+    ASSERT_TRUE(AwaitRetirement([&] { return ObjectMappingAccess::PendingSummary(mapping.Read()).count_ == 0; }));
+    EXPECT_EQ(ObjectMappingAccess::PendingSummary(mapping.Read()).bytes_, 0U);
+    EXPECT_FALSE(pipeline.Error());
+    pipeline.Close();
+  }
+
+  // Reopen from disk and verify every page matches byte-for-byte from Data region.
+  {
+    BlockDevice device(options.device_path_, options.device_);
+    IOExecutor executor(device, options.io_);
+    BootstrapStore bootstrap(executor);
+    bootstrap.Open(options.identity_);
+    MetadataEngine metadata(bootstrap, options.journal_identity_, options.journal_, options.metadata_);
+    metadata.Open();
+    DataAllocator allocator(metadata, options.objects_->allocator_);
+    allocator.Open();
+    ObjectMappingStore mapping(allocator, options.objects_->mapping_);
+    mapping.Open();
+    ObjectReferenceManager refs(mapping, options.objects_->references_);
+    RegionManager regions(bootstrap);
+    ObjectIO io(regions, executor, allocator, mapping, refs, options.objects_->max_read_bytes_,
+                options.objects_->max_write_bytes_, options.io_, 0);
+    const auto view = mapping.Read();
+    const auto summary = ObjectMappingAccess::PendingSummary(view);
+    EXPECT_EQ(summary.count_, 0U);
+    EXPECT_EQ(summary.bytes_, 0U);
+    for (const auto &[key, expected] :
+         std::vector<std::pair<ObjectKey, const std::vector<uint8_t> *>>{{k1, &expected1}, {k2, &expected2}}) {
+      auto read = io.Read(view, key, 0, expected->size());
+      read.Wait();
+      std::vector<uint8_t> actual(expected->size(), 0);
+      read.CopyTo(actual.data(), actual.size());
+      EXPECT_EQ(actual, *expected);
+    }
+  }
+}
+
+TEST(FinalPerformanceTest, S10BatchedDeferredRecoveryAndTightIOBudgetCap) {
+  DeviceFixture f;
+  auto options = f.config.deployment_.storage_;
+  const auto unit = options.objects_->allocator_.allocation_bytes_;
+  options.transactions_->deferred_max_bytes_ = unit;
+  options.transactions_->deferred_pending_tasks_ = 64;
+  options.transactions_->deferred_pending_bytes_ = 64 * unit;
+  const ObjectKey key{1, 201};
+  std::vector<uint8_t> expected(12 * unit, 0);
+
+  // Stage 1: Persist 12 recoverable Deferred obligations without running DeferredLoop.
+  {
+    BlockDevice device(options.device_path_, options.device_);
+    IOExecutor executor(device, options.io_);
+    BootstrapStore bootstrap(executor);
+    bootstrap.Create(f.config.layout_);
+    bootstrap.Open(options.identity_);
+    MetadataEngine metadata(bootstrap, options.journal_identity_, options.journal_, options.metadata_);
+    metadata.Create();
+    DataAllocator allocator(metadata, options.objects_->allocator_);
+    Durable(allocator.Create());
+    ObjectMappingStore mapping(allocator, options.objects_->mapping_);
+    Durable(mapping.Create());
+    ObjectReferenceManager refs(mapping, options.objects_->references_);
+    RegionManager regions(bootstrap);
+    ObjectIO io(regions, executor, allocator, mapping, refs, options.objects_->max_read_bytes_,
+                options.objects_->max_write_bytes_, options.io_, 0);
+    const auto space = mapping.CreateSpace(mapping.Read());
+    Durable(space.result_);
+    ASSERT_EQ(*space.space_, 1U);
+    Durable(mapping.CreateObject(mapping.Read(), key, 0, ObjectSizeMode::Variable));
+    for (size_t i = 0; i < 12; ++i) {
+      const auto view = mapping.Read();
+      std::vector<ObjectChange> changes{{ObjectOperation::Write, key, view.Describe(key).version_, i * unit, unit,
+                                         ObjectSizeMode::Variable, {}, true}};
+      std::vector<CommonInput> bytes(1);
+      bytes.front().owned_.assign(unit, static_cast<std::byte>(0x30 + i));
+      bytes.front().owned_.front() = static_cast<std::byte>(i);
+      auto write = io.WriteCommon(view, &changes, bytes, {}, {});
+      ASSERT_TRUE(write.durable_);
+      Durable(ObjectMappingAccess::Apply(mapping, view, changes, &*write.reservation_, {}, {bytes.front().owned_}));
+      std::memcpy(expected.data() + i * unit, bytes.front().owned_.data(), unit);
+    }
+    const auto summary = ObjectMappingAccess::PendingSummary(mapping.Read());
+    EXPECT_EQ(summary.count_, 12U);
+    EXPECT_EQ(summary.bytes_, 12 * unit);
+  }
+
+  // Stage 2: Reopen, verify recovered PendingSummary, explicitly CompleteBatch 4 tasks,
+  // then drain the remaining 8 under a tight 4-unit IO buffer limit.
+  {
+    BlockDevice device(options.device_path_, options.device_);
+    auto limits = options.io_;
+    limits.max_buffer_bytes_ = 8 * unit;
+    limits.progress_buffer_bytes_ = 0;
+    IOExecutor executor(device, options.io_);
+    BootstrapStore bootstrap(executor);
+    bootstrap.Open(options.identity_);
+    MetadataEngine metadata(bootstrap, options.journal_identity_, options.journal_, options.metadata_);
+    metadata.Open();
+    DataAllocator allocator(metadata, options.objects_->allocator_);
+    allocator.Open();
+    ObjectMappingStore mapping(allocator, options.objects_->mapping_);
+    mapping.Open();
+    ObjectReferenceManager refs(mapping, options.objects_->references_);
+    RegionManager regions(bootstrap);
+    ObjectIO io(regions, executor, allocator, mapping, refs, options.objects_->max_read_bytes_,
+                options.objects_->max_write_bytes_, limits, 0);
+
+    const auto recovered = ObjectMappingAccess::PendingSummary(mapping.Read());
+    ASSERT_EQ(recovered.count_, 12U);
+    ASSERT_EQ(recovered.bytes_, 12 * unit);
+
+    // Explicitly flush and CompleteBatch the first 4 tasks via WriteDeferredBatch + CompleteBatch.
+    auto first4 = ObjectMappingAccess::Pending(mapping.Read(), 4);
+    ASSERT_EQ(first4.size(), 4U);
+    std::vector<std::vector<std::byte>> bodies;
+    bodies.reserve(first4.size());
+    for (const auto &task : first4) {
+      IOReadBudget read_budget;
+      auto read = ObjectMappingAccess::ReadPayload(mapping, task.payload_, read_budget, {}, {});
+      read.Wait();
+      bodies.push_back(DecodeMetadataPayload(read));
+    }
+    {
+      ProgressWork progress(true);
+      auto batch = io.WriteDeferredBatch(first4, bodies);
+      batch.Wait();
+      CommonDataWrite done;
+      done.batch_.emplace(std::move(batch));
+      io.FinishCommon(&done);
+    }
+    Durable(ObjectMappingAccess::CompleteBatch(mapping, mapping.Read(), first4, 0, first4.size()));
+    const auto after4 = ObjectMappingAccess::PendingSummary(mapping.Read());
+    EXPECT_EQ(after4.count_, 8U);
+    EXPECT_EQ(after4.bytes_, 8 * unit);
+
+    // Start pipeline: DeferredLoop must cap batches to fit max_buffer_bytes_=4*unit and drain all 8.
+    ObjectTransactionPipeline pipeline(io, mapping, refs, *options.transactions_, {});
+    ASSERT_TRUE(AwaitRetirement([&] { return ObjectMappingAccess::PendingSummary(mapping.Read()).count_ == 0; }));
+    EXPECT_EQ(ObjectMappingAccess::PendingSummary(mapping.Read()).bytes_, 0U);
+    EXPECT_FALSE(pipeline.Error());
+    pipeline.Close();
+
+    // Verify all 12 pages read back identically from Data region.
+    const auto view = mapping.Read();
+    for (size_t i = 0; i < 12; ++i) {
+      auto read = io.Read(view, key, i * unit, unit);
+      read.Wait();
+      std::vector<uint8_t> actual(unit, 0);
+      read.CopyTo(actual.data(), actual.size());
+      EXPECT_EQ(std::memcmp(actual.data(), expected.data() + i * unit, unit), 0) << "page=" << i;
+    }
+  }
+}
 }  // namespace bustub

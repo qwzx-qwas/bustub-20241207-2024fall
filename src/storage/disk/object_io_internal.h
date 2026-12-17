@@ -26,6 +26,12 @@ struct CommonDataWrite {
   std::optional<IOBatch> batch_;
   bool durable_{false};
 };
+struct DeferredBatchLimits {
+  size_t max_operations_{0};
+  uint64_t max_write_bytes_{0};
+  uint64_t max_buffer_bytes_{0};
+  uint64_t alignment_padding_{0};
+};
 /** Internal component, constructed only by the node owner from one bound stack.
  * Its dependencies outlive Close. It owns no worker, WAL, or clean-data cache.
  */
@@ -49,7 +55,10 @@ class ObjectIO {
                    const std::vector<CommonInput> &bytes, const std::vector<ObjectControlMutation> &controls,
                    std::function<void()> ready) -> CommonDataWrite;
   void FinishCommon(CommonDataWrite *write);
+  auto DeferredBatchBudget() const -> DeferredBatchLimits;
   auto WriteDeferred(const DeferredTarget &target, const std::vector<std::byte> &body) -> IOBatch;
+  auto WriteDeferredBatch(const std::vector<DeferredTarget> &targets,
+                          const std::vector<std::vector<std::byte>> &bodies) -> IOBatch;
   auto ScrubRead(const ObjectMappingSnapshot &view, const ObjectScrubCandidate &candidate) -> ObjectRead;
   void FinishScrub(const ObjectRead &read);
   void Close();

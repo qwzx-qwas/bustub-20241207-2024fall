@@ -706,6 +706,12 @@ void ObjectIO::FinishCommon(CommonDataWrite *write) {
     write->batch_.reset();  // B's Journal must be able to use these IO slots.
   }
 }
+auto ObjectIO::DeferredBatchBudget() const -> DeferredBatchLimits {
+  const bool progress = ProgressWork::Active();
+  return {io_limits_.max_operations_ - (progress ? 0 : io_limits_.progress_operations_), max_write_bytes_,
+          io_limits_.max_buffer_bytes_ - (progress ? 0 : io_limits_.progress_buffer_bytes_),
+          executor_.DeviceInfo().memory_alignment_ - 1};
+}
 auto ObjectIO::WriteDeferred(const DeferredTarget &target, const std::vector<std::byte> &body) -> IOBatch {
   if (body.empty() || body.size() > target.capacity_ || target.capacity_ > max_write_bytes_)
     throw std::invalid_argument("Deferred body exceeds its owned target or IO budget");
@@ -718,6 +724,62 @@ auto ObjectIO::WriteDeferred(const DeferredTarget &target, const std::vector<std
   std::memset(prepared.batch_->Buffer(0) + body.size(), 0, target.capacity_ - body.size());
   prepared.batch_->RetainUntilComplete(
       [activity, pin = target.payload_.retention_](const IOBatchResult &result) { activity->Complete(result); });
+  Accepted(executor_.TrySubmit(*prepared.batch_));
+  return std::move(*prepared.batch_);
+}
+auto ObjectIO::WriteDeferredBatch(const std::vector<DeferredTarget> &targets,
+                                  const std::vector<std::vector<std::byte>> &bodies) -> IOBatch {
+  if (targets.empty() || targets.size() != bodies.size()) {
+    throw std::invalid_argument("Deferred batch must be nonempty and match bodies");
+  }
+  if (targets.size() == 1) {
+    return WriteDeferred(targets.front(), bodies.front());
+  }
+  std::vector<size_t> order(targets.size());
+  for (size_t i = 0; i < targets.size(); ++i) order[i] = i;
+  std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return targets[a].offset_ < targets[b].offset_; });
+  auto activity = std::make_shared<Activity>(state_);
+  std::vector<RegionIORequest> requests;
+  std::vector<std::shared_ptr<void>> pins;
+  requests.reserve(targets.size());
+  pins.reserve(targets.size());
+  uint64_t total_write_bytes = 0;
+  uint64_t prev_end = 0;
+  bool has_prev = false;
+  for (const auto idx : order) {
+    const auto &target = targets[idx];
+    const auto &body = bodies[idx];
+    if (body.empty() || body.size() > target.capacity_ || target.capacity_ > max_write_bytes_) {
+      throw std::invalid_argument("Deferred body exceeds its owned target or IO budget");
+    }
+    if (target.capacity_ > max_write_bytes_ - total_write_bytes) {
+      throw MetadataError(MetadataErrorCode::ResourceUnavailable, "Deferred batch exceeds data write budget");
+    }
+    const auto range = StorageByteRange::Create(target.offset_, target.capacity_);
+    if (!range) {
+      throw std::invalid_argument("Deferred target range overflows");
+    }
+    if (has_prev && target.offset_ < prev_end) {
+      throw std::logic_error("Deferred batch has overlapping data targets");
+    }
+    prev_end = target.offset_ + target.capacity_;
+    has_prev = true;
+    total_write_bytes += target.capacity_;
+    requests.push_back({region_, IOOperation::Write, target.offset_, target.capacity_});
+    pins.push_back(target.payload_.retention_);
+  }
+  CheckBatchBudget(requests);
+  auto prepared = regions_.TryPrepare(requests, true);
+  Accepted(prepared);
+  for (size_t k = 0; k < order.size(); ++k) {
+    const auto idx = order[k];
+    const auto &target = targets[idx];
+    const auto &body = bodies[idx];
+    std::memcpy(prepared.batch_->Buffer(k), body.data(), body.size());
+    std::memset(prepared.batch_->Buffer(k) + body.size(), 0, target.capacity_ - body.size());
+  }
+  prepared.batch_->RetainUntilComplete(
+      [activity, pins = std::move(pins)](const IOBatchResult &result) { activity->Complete(result); });
   Accepted(executor_.TrySubmit(*prepared.batch_));
   return std::move(*prepared.batch_);
 }
