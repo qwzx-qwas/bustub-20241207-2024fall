@@ -73,6 +73,7 @@ struct DistributedNodeConfig {
   size_t max_write_requests_{32};
   size_t max_write_bytes_{32U * 1024U * 1024U};
   size_t max_write_command_bytes_{1024U * 1024U};
+  uint64_t client_idle_timeout_ms_{60000};
 
   void Validate() const;
 };

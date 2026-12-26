@@ -363,19 +363,28 @@ class ThreeNodeInProcessCluster {
 
   void AwaitSnapshotBase(NodeId id, uint64_t index) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    ClientResponseV1 last{};
+    std::string last_err;
     while (std::chrono::steady_clock::now() < deadline) {
       try {
         const auto response =
             DistributedClient::Send(client_endpoints_[id - 1], ClientStatusRequestV1{next_status_request_++}, 500);
+        last = response;
         if (response.status_ == ClientResponseStatus::OK && response.snapshot_base_index_ >= index &&
             response.published_applied_index_ >= index) {
           return;
         }
-      } catch (const std::exception &) {
+      } catch (const std::exception &e) {
+        last_err = e.what();
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(25));
     }
-    throw std::runtime_error("timed out waiting for production snapshot base");
+    throw std::runtime_error("timed out waiting for production snapshot base (id=" + std::to_string(id) +
+                             " target=" + std::to_string(index) + " status=" + std::to_string(static_cast<int>(last.status_)) +
+                             " commit=" + std::to_string(last.commit_index_) + " applied=" + std::to_string(last.last_applied_) +
+                             " pub=" + std::to_string(last.published_applied_index_) +
+                             " snap=" + std::to_string(last.snapshot_base_index_) +
+                             " fatal=" + DistributedNodeTestPeer::FatalMessage(*nodes_[id - 1]) + " err=" + last_err + ")");
   }
 
   void AwaitSnapshotGenerationCount(NodeId id, size_t expected, uint64_t minimum_published_index = 0) {

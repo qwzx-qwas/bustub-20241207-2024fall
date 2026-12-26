@@ -339,8 +339,12 @@ void TcpRaftTransport::ReceiveLoop() {
   std::list<FramedSocket> connections;
   while (running_) {
     std::vector<pollfd> descriptors{{listen_fd_, POLLIN, 0}};
-    for (auto &connection : connections) descriptors.push_back({connection.Fd(), POLLIN, 0});
-    const auto status = poll(descriptors.data(), descriptors.size(), 100);
+    bool has_buffered = false;
+    for (auto &connection : connections) {
+      if (connection.HasBufferedInput()) has_buffered = true;
+      descriptors.push_back({connection.Fd(), POLLIN, 0});
+    }
+    const auto status = poll(descriptors.data(), descriptors.size(), has_buffered ? 0 : 100);
     if (status < 0) {
       const int err = errno;
       if (err == EINTR) continue;
@@ -364,18 +368,22 @@ void TcpRaftTransport::ReceiveLoop() {
       const auto events = descriptors[position++].revents;
       bool closed = events & (POLLERR | POLLNVAL);
       try {
-        if (events & (POLLIN | POLLHUP)) {
-          auto result = it->Receive(RaftRpcCodec::PayloadSizeFromPrefix, 12);
-          closed |= result == FramedSocket::Result::Closed;
-          if (result == FramedSocket::Result::Ready) {
+        if (!closed && ((events & (POLLIN | POLLHUP)) || it->HasBufferedInput())) {
+          // Drain coalesced buffered frames with a per-turn cap so one peer
+          // cannot starve others.
+          for (size_t frames = 0; frames < 16 && !closed; ++frames) {
+            auto result = it->Receive(RaftRpcCodec::PayloadSizeFromPrefix, 12);
+            closed |= result == FramedSocket::Result::Closed;
+            if (result != FramedSocket::Result::Ready) break;
             auto envelope = RaftRpcCodec::Decode(it->Input());
             auto charge = it->Consume();
             if (envelope.to_ != local_node_id_ || peers_.count(envelope.from_) == 0 || envelope.group_id_ != group_id_)
               throw std::runtime_error("TCP Raft envelope is not from a configured peer");
             if (running_) receiver_(std::move(envelope));
+            if (!it->HasBufferedInput()) break;
           }
         }
-        if (it->Partial() && std::chrono::steady_clock::now() - it->Started() >
+        if (!closed && it->Partial() && std::chrono::steady_clock::now() - it->Started() >
                             std::chrono::milliseconds(connect_timeout_ms_)) closed = true;
       } catch (const std::exception &) {
         ++dropped_messages_;

@@ -126,7 +126,7 @@ void DistributedNodeConfig::Validate() const {
       election_timeout_min_ms_ == 0 || election_timeout_min_ms_ >= election_timeout_max_ms_ ||
       heartbeat_interval_ms_ == 0 || heartbeat_interval_ms_ > (election_timeout_min_ms_ - 1) / 2 ||
       tick_interval_ms_ == 0 || tick_interval_ms_ > heartbeat_interval_ms_ || client_timeout_ms_ == 0 ||
-      buffer_pool_size_ == 0 || snapshot_threshold_entries_ == 0 || max_write_requests_ == 0 ||
+      client_idle_timeout_ms_ == 0 || buffer_pool_size_ == 0 || snapshot_threshold_entries_ == 0 || max_write_requests_ == 0 ||
       max_write_command_bytes_ == 0 || max_write_command_bytes_ > CommandBatchCodec::MAX_ENCODED_BATCH_BYTES ||
       max_write_bytes_ < 4 * max_write_command_bytes_) {
     throw std::runtime_error("invalid distributed node configuration");
@@ -960,12 +960,18 @@ void DistributedNode::ClientLoop() {
     std::optional<ClientResponseV1> response_;
   };
   std::list<Connection> connections;
+  const auto poll_timeout_ms =
+      static_cast<int>(std::min<uint64_t>(config_.tick_interval_ms_, std::max<uint64_t>(1, config_.client_idle_timeout_ms_ / 2)));
   while (running_) {
     std::vector<pollfd> descriptors{{client_listen_fd_, POLLIN, 0}, {client_wake_fd_, POLLIN, 0}};
-    for (auto &connection : connections)
-      descriptors.push_back({connection.socket_.Fd(),
-          static_cast<short>(connection.socket_.HasOutput() ? POLLOUT : (!connection.request_ ? POLLIN : 0)), 0});
-    const auto ready = poll(descriptors.data(), descriptors.size(), static_cast<int>(config_.tick_interval_ms_));
+    bool has_buffered_ready = false;
+    for (auto &connection : connections) {
+      const bool can_read = !connection.socket_.HasOutput() && !connection.request_;
+      if (can_read && connection.socket_.HasBufferedInput()) has_buffered_ready = true;
+      descriptors.push_back(
+          {connection.socket_.Fd(), static_cast<short>(connection.socket_.HasOutput() ? POLLOUT : (can_read ? POLLIN : 0)), 0});
+    }
+    const auto ready = poll(descriptors.data(), descriptors.size(), has_buffered_ready ? 0 : poll_timeout_ms);
     if (ready < 0 && errno == EINTR) continue;
     if (ready < 0) {
       std::lock_guard lock(mutex_);
@@ -981,6 +987,7 @@ void DistributedNode::ClientLoop() {
     }
     size_t position = 2;
     bool advance_reads = false;
+    const auto now = std::chrono::steady_clock::now();
     for (auto it = connections.begin(); it != connections.end();) {
       auto &connection = *it;
       const auto events = descriptors[position++].revents;
@@ -996,8 +1003,11 @@ void DistributedNode::ClientLoop() {
             connection.request_ = ClientProtocolCodec::DecodeRequest(connection.socket_.Input());
             connection.state_.emplace();
             connection.state_->charge_ = connection.socket_.Consume();
-          } else if (connection.socket_.Partial() && std::chrono::steady_clock::now() - connection.socket_.Started() >
-                     std::chrono::milliseconds(config_.client_timeout_ms_)) closed = true;
+          } else if (connection.socket_.Partial()) {
+            if (now - connection.socket_.Started() > std::chrono::milliseconds(config_.client_timeout_ms_)) closed = true;
+          } else if (now - connection.socket_.LastActive() > std::chrono::milliseconds(config_.client_idle_timeout_ms_)) {
+            closed = true;
+          }
         }
       } catch (const std::exception &error) {
         std::clog << "CLIENT_CONNECTION_ERROR " << error.what() << '\n';

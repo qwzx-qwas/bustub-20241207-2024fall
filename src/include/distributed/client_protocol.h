@@ -15,6 +15,7 @@
 #include <variant>
 #include <vector>
 
+#include "common/byte_codec.h"
 #include "raft/raft_types.h"
 
 namespace bustub {
@@ -99,10 +100,10 @@ class ClientProtocolCodec {
   static constexpr size_t MAX_SQL_BYTES = 8U * 1024U * 1024U;
 
   static auto EncodeRequest(const ClientRequestV1 &request) -> std::vector<std::byte>;
-  static auto DecodeRequest(const std::vector<std::byte> &frame) -> ClientRequestV1;
+  static auto DecodeRequest(ByteView frame) -> ClientRequestV1;
   static auto EncodeResponse(const ClientResponseV1 &response) -> std::vector<std::byte>;
-  static auto DecodeResponse(const std::vector<std::byte> &frame) -> ClientResponseV1;
-  static auto PayloadSizeFromPrefix(const std::vector<std::byte> &prefix) -> size_t;
+  static auto DecodeResponse(ByteView frame) -> ClientResponseV1;
+  static auto PayloadSizeFromPrefix(ByteView prefix) -> size_t;
 };
 
 }  // namespace bustub

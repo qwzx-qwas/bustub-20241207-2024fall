@@ -9,6 +9,7 @@
 #include "distributed/client_protocol.h"
 
 #include <array>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <type_traits>
@@ -70,7 +71,11 @@ auto Frame(ClientFrameType type, const std::vector<std::byte> &body) -> std::vec
                               payload.Data());
 }
 
-auto ReadFrame(const std::vector<std::byte> &frame) -> std::pair<ClientFrameType, std::vector<std::byte>> {
+auto SpanEquals(const std::vector<std::byte> &lhs, ByteView rhs) -> bool {
+  return lhs.size() == rhs.size() && (lhs.empty() || std::memcmp(lhs.data(), rhs.data(), lhs.size()) == 0);
+}
+
+auto ReadFrame(ByteView frame) -> std::pair<ClientFrameType, std::vector<std::byte>> {
   const auto payload =
       DecodeVersionedFrame({CLIENT_MAGIC.data(), CLIENT_MAGIC.size(), ClientProtocolCodec::FORMAT_VERSION,
                             ClientProtocolCodec::MAX_PAYLOAD_BYTES, "client protocol frame"},
@@ -82,7 +87,7 @@ auto ReadFrame(const std::vector<std::byte> &frame) -> std::pair<ClientFrameType
 
 }  // namespace
 
-auto ClientProtocolCodec::PayloadSizeFromPrefix(const std::vector<std::byte> &prefix) -> size_t {
+auto ClientProtocolCodec::PayloadSizeFromPrefix(ByteView prefix) -> size_t {
   return VersionedFramePayloadSize(
       {CLIENT_MAGIC.data(), CLIENT_MAGIC.size(), FORMAT_VERSION, MAX_PAYLOAD_BYTES, "client protocol frame"}, prefix);
 }
@@ -134,7 +139,7 @@ auto ClientProtocolCodec::EncodeRequest(const ClientRequestV1 &request) -> std::
       request);
 }
 
-auto ClientProtocolCodec::DecodeRequest(const std::vector<std::byte> &frame) -> ClientRequestV1 {
+auto ClientProtocolCodec::DecodeRequest(ByteView frame) -> ClientRequestV1 {
   const auto [type, bytes] = ReadFrame(frame);
   ByteReader body(bytes);
   ClientRequestV1 request;
@@ -159,7 +164,7 @@ auto ClientProtocolCodec::DecodeRequest(const std::vector<std::byte> &frame) -> 
     default:
       throw std::runtime_error("client frame is not a request");
   }
-  if (!body.Empty() || EncodeRequest(request) != frame) {
+  if (!body.Empty() || !SpanEquals(EncodeRequest(request), frame)) {
     throw std::runtime_error("non-canonical client request frame");
   }
   return request;
@@ -199,7 +204,7 @@ auto ClientProtocolCodec::EncodeResponse(const ClientResponseV1 &response) -> st
   return Frame(ClientFrameType::RESPONSE, body.Data());
 }
 
-auto ClientProtocolCodec::DecodeResponse(const std::vector<std::byte> &frame) -> ClientResponseV1 {
+auto ClientProtocolCodec::DecodeResponse(ByteView frame) -> ClientResponseV1 {
   const auto [type, bytes] = ReadFrame(frame);
   if (type != ClientFrameType::RESPONSE) {
     throw std::runtime_error("client frame is not a response");
@@ -227,7 +232,7 @@ auto ClientProtocolCodec::DecodeResponse(const std::vector<std::byte> &frame) ->
     throw std::runtime_error("client response payload exceeds its frame");
   }
   response.payload_ = body.ReadBytes(payload_size);
-  if (!body.Empty() || EncodeResponse(response) != frame) {
+  if (!body.Empty() || !SpanEquals(EncodeResponse(response), frame)) {
     throw std::runtime_error("non-canonical client response frame");
   }
   return response;

@@ -206,15 +206,15 @@ auto EncodeVersionedFrame(const VersionedFrameSpec &spec, const std::vector<std:
   return writer.Take();
 }
 
-auto VersionedFramePayloadSize(const VersionedFrameSpec &spec, const std::vector<std::byte> &prefix) -> size_t {
+auto VersionedFramePayloadSize(const VersionedFrameSpec &spec, ByteView prefix) -> size_t {
   ValidateMagic(spec.magic_, spec.magic_size_, spec.name_);
   if (prefix.size() != spec.magic_size_ + sizeof(uint32_t) * 2) {
     throw FrameError(spec.name_, "prefix length mismatch");
   }
-  ByteReader reader(prefix);
-  if (reader.ReadBytes(spec.magic_size_) != std::vector<std::byte>(spec.magic_, spec.magic_ + spec.magic_size_)) {
+  if (std::memcmp(prefix.data(), spec.magic_, spec.magic_size_) != 0) {
     throw FrameError(spec.name_, "magic mismatch");
   }
+  ByteReader reader(prefix.data() + spec.magic_size_, prefix.size() - spec.magic_size_);
   if (reader.ReadU32() != spec.version_) {
     throw FrameError(spec.name_, "version is unsupported");
   }
@@ -225,14 +225,12 @@ auto VersionedFramePayloadSize(const VersionedFrameSpec &spec, const std::vector
   return payload_size;
 }
 
-auto DecodeVersionedFrame(const VersionedFrameSpec &spec, const std::vector<std::byte> &frame)
-    -> std::vector<std::byte> {
+auto DecodeVersionedFrame(const VersionedFrameSpec &spec, ByteView frame) -> std::vector<std::byte> {
   const auto prefix_size = spec.magic_size_ + sizeof(uint32_t) * 2;
   if (frame.size() < prefix_size + sizeof(uint32_t)) {
     throw FrameError(spec.name_, "is truncated");
   }
-  const std::vector<std::byte> prefix(frame.begin(), frame.begin() + static_cast<ptrdiff_t>(prefix_size));
-  const auto payload_size = VersionedFramePayloadSize(spec, prefix);
+  const auto payload_size = VersionedFramePayloadSize(spec, frame.subspan(0, prefix_size));
   if (frame.size() != prefix_size + payload_size + sizeof(uint32_t)) {
     throw FrameError(spec.name_, "length mismatch");
   }

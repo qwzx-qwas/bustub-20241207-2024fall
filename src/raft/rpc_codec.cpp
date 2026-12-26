@@ -9,6 +9,7 @@
 #include "raft/rpc_codec.h"
 
 #include <array>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <type_traits>
@@ -329,7 +330,7 @@ auto DecodeMessage(RpcType type, const std::vector<std::byte> &bytes) -> RaftMes
 
 }  // namespace
 
-auto RaftRpcCodec::PayloadSizeFromPrefix(const std::vector<std::byte> &prefix) -> size_t {
+auto RaftRpcCodec::PayloadSizeFromPrefix(ByteView prefix) -> size_t {
   return VersionedFramePayloadSize(
       {RPC_MAGIC.data(), RPC_MAGIC.size(), FORMAT_VERSION, MAX_PAYLOAD_BYTES, "Raft RPC frame"}, prefix);
 }
@@ -354,7 +355,7 @@ auto RaftRpcCodec::Encode(const RaftEnvelope &envelope) -> std::vector<std::byte
                               payload.Data());
 }
 
-auto RaftRpcCodec::Decode(const std::vector<std::byte> &frame) -> RaftEnvelope {
+auto RaftRpcCodec::Decode(ByteView frame) -> RaftEnvelope {
   const auto payload = DecodeVersionedFrame(
       {RPC_MAGIC.data(), RPC_MAGIC.size(), FORMAT_VERSION, MAX_PAYLOAD_BYTES, "Raft RPC frame"}, frame);
   ByteReader body(payload);
@@ -369,7 +370,8 @@ auto RaftRpcCodec::Decode(const std::vector<std::byte> &frame) -> RaftEnvelope {
       envelope.group_id_.size() > MAX_GROUP_ID_BYTES || !body.Empty()) {
     throw std::runtime_error("invalid Raft RPC envelope");
   }
-  if (Encode(envelope) != frame) {
+  const auto canonical = Encode(envelope);
+  if (canonical.size() != frame.size() || std::memcmp(canonical.data(), frame.data(), frame.size()) != 0) {
     throw std::runtime_error("non-canonical Raft RPC frame");
   }
   return envelope;

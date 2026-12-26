@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "common/byte_codec.h"
 #include "raft/raft_types.h"
 
 namespace bustub {
@@ -24,10 +25,10 @@ class RaftRpcCodec {
   static constexpr size_t MAX_PAYLOAD_BYTES = 128U * 1024U * 1024U;
 
   static auto Encode(const RaftEnvelope &envelope) -> std::vector<std::byte>;
-  static auto Decode(const std::vector<std::byte> &frame) -> RaftEnvelope;
+  static auto Decode(ByteView frame) -> RaftEnvelope;
 
   /** Validate a 16-byte prefix and return payload bytes (the trailing CRC is not included). */
-  static auto PayloadSizeFromPrefix(const std::vector<std::byte> &prefix) -> size_t;
+  static auto PayloadSizeFromPrefix(ByteView prefix) -> size_t;
 };
 
 }  // namespace bustub
