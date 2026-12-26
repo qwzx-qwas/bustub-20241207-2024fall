@@ -413,7 +413,8 @@ auto ObjectMappingSnapshot::Controls(ObjectKey owner, uint64_t from, size_t limi
 }
 auto ObjectMappingAccess::Unit(ObjectMappingStore &store) -> uint64_t { return store.impl_->context_->unit_; }
 auto ObjectMappingAccess::PlanReuse(const ObjectMappingSnapshot &base, ObjectKey key, uint64_t offset, uint64_t length,
-                                    uint64_t budget, ObjectChange *change) -> bool {
+                                    uint64_t budget, ObjectChange *change, bool *blocked_by_deferred) -> bool {
+  if (blocked_by_deferred != nullptr) *blocked_by_deferred = false;
   if (base.context_->format_ < 5 || length == 0) return false;
   const auto info = base.Describe(key);
   if (info.size_ == 0 || offset > info.size_) return false;
@@ -434,16 +435,19 @@ auto ObjectMappingAccess::PlanReuse(const ObjectMappingSnapshot &base, ObjectKey
   candidate.offset_ = span.offset_;
   candidate.length_ = stop - span.offset_;
   candidate.reuse_ = ObjectReuseTarget{span.data_->allocation_, f[0], f[1]};
-  if (!CanReuse(base, candidate)) return false;
+  if (!CanReuse(base, candidate, blocked_by_deferred)) return false;
   *change = std::move(candidate);
   return true;
 }
-auto ObjectMappingAccess::CanReuse(const ObjectMappingSnapshot &base, const ObjectChange &change) -> bool {
+auto ObjectMappingAccess::CanReuse(const ObjectMappingSnapshot &base, const ObjectChange &change,
+                                   bool *blocked_by_deferred) -> bool {
+  if (blocked_by_deferred != nullptr) *blocked_by_deferred = false;
   if (!change.reuse_ || base.context_->format_ < 5) return false;
   const auto &r = *change.reuse_;
   const auto key = change.object_;
   const auto d = ReadDescription(base.base_, key);
-  if (d.info_.version_ != change.version_ || base.base_.Get(Key(Deferred, key, r.allocation_))) return false;
+  if (d.info_.version_ != change.version_) return false;
+  if (blocked_by_deferred == nullptr && base.base_.Get(Key(Deferred, key, r.allocation_))) return false;
   const auto value = base.base_.Get(Key(Allocation, key, r.allocation_));
   if (!value) return false;
   const auto f = Decode(*value, 4);
@@ -457,9 +461,16 @@ auto ObjectMappingAccess::CanReuse(const ObjectMappingSnapshot &base, const Obje
   const auto owned = base.base_.Get(Key(OwnedRange, key, r.offset_));
   if (!owned || *owned != Encode({r.capacity_, r.allocation_})) return false;
   const auto unit = base.context_->unit_;
-  return base.base_
-      .Scan(Key(SharedUnit, key, r.offset_ / unit), Key(SharedUnit, key, End(r.offset_, r.capacity_) / unit), 1)
-      .empty();
+  if (!base.base_
+           .Scan(Key(SharedUnit, key, r.offset_ / unit), Key(SharedUnit, key, End(r.offset_, r.capacity_) / unit), 1)
+           .empty()) {
+    return false;
+  }
+  if (blocked_by_deferred != nullptr && base.base_.Get(Key(Deferred, key, r.allocation_))) {
+    *blocked_by_deferred = true;
+    return false;
+  }
+  return true;
 }
 auto ObjectMappingAccess::Prepare(ObjectMappingStore &store, const ObjectMappingSnapshot &base,
                                   const std::vector<ObjectChange> &operations, DataReservation *reservation,

@@ -371,8 +371,13 @@ struct ObjectTransactionPipeline::Impl {
           if (!op.common_only_ && options_.deferred_max_bytes_ != 0) {
             // Whole-allocation redo protects preserved bytes as well as the
             // patch. Bound extra assembly by the already-admitted two units.
+            bool reuse_blocked_by_deferred = false;
             ObjectMappingAccess::PlanReuse(*task.view_, op.object_, target, op.Size(),
-                                           std::min(options_.deferred_max_bytes_, End(op.Size(), 2 * unit_)), &change);
+                                           std::min(options_.deferred_max_bytes_, End(op.Size(), 2 * unit_)), &change,
+                                           &reuse_blocked_by_deferred);
+            if (reuse_blocked_by_deferred) {
+              WakeDeferredUrgent();
+            }
           }
           if (change.length_ > options_.max_request_bytes_ + 2 * unit_) {
             throw std::invalid_argument("object assembly exceeds request budget");
@@ -1009,7 +1014,7 @@ struct ObjectTransactionPipeline::Impl {
     ProgressWork progress(true);
     const auto batch_tasks = DeferredBatchTaskLimit();
     const auto batch_bytes = DeferredBatchByteLimit();
-    constexpr auto kDeferredLinger = std::chrono::milliseconds(50);
+    constexpr auto kDeferredLinger = std::chrono::milliseconds(20);
     for (;;) {
       {
         std::unique_lock<std::mutex> lock(state_->mutex_);

@@ -50,8 +50,9 @@ struct PreparedObjectChange {
 struct ObjectMappingAccess {
   // One intact, unshared allocation only. Planning is not overwrite permission.
   static auto PlanReuse(const ObjectMappingSnapshot &base, ObjectKey key, uint64_t offset, uint64_t length,
-                        uint64_t budget, ObjectChange *change) -> bool;
-  static auto CanReuse(const ObjectMappingSnapshot &base, const ObjectChange &change) -> bool;
+                        uint64_t budget, ObjectChange *change, bool *blocked_by_deferred = nullptr) -> bool;
+  static auto CanReuse(const ObjectMappingSnapshot &base, const ObjectChange &change,
+                       bool *blocked_by_deferred = nullptr) -> bool;
   static void MaintainMetadata(ObjectMappingStore &store, size_t pages, bool checkpoint);
   static auto ScrubMetadata(ObjectMappingStore &store) -> bool;
   static auto Unit(ObjectMappingStore &store) -> uint64_t;

@@ -4870,4 +4870,89 @@ TEST(FinalPerformanceTest, S10BatchedDeferredRecoveryAndTightIOBudgetCap) {
     }
   }
 }
+
+TEST(FinalPerformanceTest, S10HotPageDeferredCollisionTriggersUrgentDrainAndReuses) {
+  DeviceFixture f;
+  auto options = f.config.deployment_.storage_;
+  const auto unit = options.objects_->allocator_.allocation_bytes_;
+  options.transactions_->deferred_max_bytes_ = unit;
+  options.transactions_->deferred_pending_tasks_ = 64;
+  options.transactions_->deferred_pending_bytes_ = 64 * unit;
+  const ObjectKey key{1, 301};
+
+  BlockDevice device(options.device_path_, options.device_);
+  IOExecutor executor(device, options.io_);
+  BootstrapStore bootstrap(executor);
+  bootstrap.Create(f.config.layout_);
+  bootstrap.Open(options.identity_);
+  MetadataEngine metadata(bootstrap, options.journal_identity_, options.journal_, options.metadata_);
+  metadata.Create();
+  DataAllocator allocator(metadata, options.objects_->allocator_);
+  Durable(allocator.Create());
+  ObjectMappingStore mapping(allocator, options.objects_->mapping_);
+  Durable(mapping.Create());
+  ObjectReferenceManager refs(mapping, options.objects_->references_);
+  RegionManager regions(bootstrap);
+  ObjectIO io(regions, executor, allocator, mapping, refs, options.objects_->max_read_bytes_,
+              options.objects_->max_write_bytes_, options.io_, 0);
+  const auto space = mapping.CreateSpace(mapping.Read());
+  Durable(space.result_);
+  ASSERT_EQ(*space.space_, 1U);
+  Durable(mapping.CreateObject(mapping.Read(), key, 0, ObjectSizeMode::Variable));
+
+  // Persist one pending Deferred write on page 0 without starting DeferredLoop yet.
+  {
+    const auto view = mapping.Read();
+    std::vector<ObjectChange> changes{
+        {ObjectOperation::Write, key, view.Describe(key).version_, 0, unit, ObjectSizeMode::Variable, {}, true}};
+    std::vector<CommonInput> bytes(1);
+    bytes.front().owned_.assign(unit, std::byte{0x11});
+    auto write = io.WriteCommon(view, &changes, bytes, {}, {});
+    ASSERT_TRUE(write.durable_);
+    Durable(ObjectMappingAccess::Apply(mapping, view, changes, &*write.reservation_, {}, {bytes.front().owned_}));
+  }
+
+  // Case 1: PlanReuse on that pending page must report blocked_by_deferred = true.
+  {
+    const auto view = mapping.Read();
+    ObjectChange probe{ObjectOperation::Write, key, view.Describe(key).version_, 0, unit, ObjectSizeMode::Variable, {}};
+    bool blocked_by_deferred = false;
+    EXPECT_FALSE(ObjectMappingAccess::PlanReuse(view, key, 0, unit, unit, &probe, &blocked_by_deferred));
+    EXPECT_TRUE(blocked_by_deferred);
+  }
+
+  // Case 2: Repeated overwrites on the same hot page through ObjectTransactionPipeline
+  // wake DeferredLoop urgently, drain cleanly, and allow PlanReuse once drained.
+  ObjectTransactionPipeline pipeline(io, mapping, refs, *options.transactions_, {});
+  for (uint8_t round = 0; round < 16; ++round) {
+    std::vector<std::byte> payload(unit, static_cast<std::byte>(0x50 + round));
+    payload.front() = static_cast<std::byte>(round);
+    ObjectMutation op{ObjectOperation::Write, key, 0, ObjectSizeMode::Variable, std::move(payload)};
+    ObjectTransaction tx{{std::move(op)}, {}};
+    auto sub = pipeline.Submit(tx);
+    ASSERT_EQ(sub.admission_, IOAdmission::Accepted);
+    sub.ticket_->Wait();
+    Durable(sub.ticket_->Result());
+    ASSERT_EQ(sub.ticket_->Disposition(), ObjectTransactionDisposition::Durable);
+  }
+  ASSERT_TRUE(AwaitRetirement([&] { return ObjectMappingAccess::PendingSummary(mapping.Read()).count_ == 0; }));
+  EXPECT_FALSE(pipeline.Error());
+
+  // Case 3: Once drained, PlanReuse succeeds and blocked_by_deferred = false.
+  {
+    const auto view = mapping.Read();
+    ObjectChange probe{ObjectOperation::Write, key, view.Describe(key).version_, 0, unit, ObjectSizeMode::Variable, {}};
+    bool blocked_by_deferred = true;
+    EXPECT_TRUE(ObjectMappingAccess::PlanReuse(view, key, 0, unit, unit, &probe, &blocked_by_deferred));
+    EXPECT_FALSE(blocked_by_deferred);
+  }
+  pipeline.Close();
+
+  auto read = io.Read(mapping.Read(), key, 0, unit);
+  read.Wait();
+  std::vector<uint8_t> actual(unit, 0);
+  read.CopyTo(actual.data(), actual.size());
+  EXPECT_EQ(actual.front(), 15U);
+  EXPECT_EQ(actual.back(), 0x50U + 15U);
+}
 }  // namespace bustub
