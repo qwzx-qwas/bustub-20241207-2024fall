@@ -472,22 +472,24 @@ auto ObjectMappingAccess::CanReuse(const ObjectMappingSnapshot &base, const Obje
   }
   return true;
 }
-auto ObjectMappingAccess::Prepare(ObjectMappingStore &store, const ObjectMappingSnapshot &base,
-                                  const std::vector<ObjectChange> &operations, DataReservation *reservation,
-                                  const std::vector<ObjectControlMutation> &controls,
-                                  const std::vector<std::vector<std::byte>> &payloads, bool preflight)
-    -> PreparedObjectChange {
-  auto &s = *store.impl_;
-  Active active(*s.context_);
-  s.Check(base);
-  Changes changes(s.context_->options_);
+namespace {
+void AppendPrepared(const ObjectMappingContext &context, const ObjectMappingSnapshot &base, const MetadataSnapshot &meta,
+                    const std::vector<ObjectChange> &operations, DataReservation *reservation,
+                    const std::vector<ObjectControlMutation> &controls,
+                    const std::vector<std::vector<std::byte>> &payloads, bool preflight, Changes *changes,
+                    std::vector<MetadataPayloadMutation> *journal_payloads,
+                    std::set<std::pair<uint64_t, uint64_t>> *seen_objects = nullptr,
+                    std::set<std::tuple<uint64_t, uint64_t, uint64_t>> *seen_controls = nullptr) {
   // Validate exact ownership partition before creating mapping facts. No caller
   // may supply a device address not covered by this actual reservation.
   size_t extent = 0;
   uint64_t used = 0;
   for (const auto &op : operations) {
+    if (seen_objects != nullptr && !seen_objects->emplace(op.object_.space_, op.object_.number_).second) {
+      throw std::invalid_argument("group commit contains conflicting objects");
+    }
     if (op.reuse_) {
-      if (!op.deferred_ || !CanReuse(base, op))
+      if (!op.deferred_ || !ObjectMappingAccess::CanReuse(base, op))
         throw MetadataError(MetadataErrorCode::Conflict, "overwrite ownership changed before publication");
       continue;
     }
@@ -509,22 +511,21 @@ auto ObjectMappingAccess::Prepare(ObjectMappingStore &store, const ObjectMapping
   if (reservation != nullptr && (extent != reservation->Extents().size() || used != 0)) {
     throw std::invalid_argument("object transaction leaves an unowned allocation");
   }
-  std::vector<MetadataPayloadMutation> journal_payloads;
   size_t operation = 0;
   for (const auto &op : operations) {
     const auto payload_index = operation++;
     const auto key = op.object_;
     if (op.operation_ == ObjectOperation::Create) {
-      if (!base.base_.Get(Key(Space, {key.space_, 0}, 0))) {
+      if (!meta.Get(Key(Space, {key.space_, 0}, 0))) {
         Fail(ObjectMappingErrorCode::NotFound, "object space does not exist");
       }
-      if (base.base_.Get(Key(Descriptor, key, 0))) {
+      if (meta.Get(Key(Descriptor, key, 0))) {
         Fail(ObjectMappingErrorCode::AlreadyExists, "object identity cannot be reused");
       }
-      changes.Put(Key(Descriptor, key, 0), EncodeDescription({true, {op.length_, 1, op.mode_}, 1, 1, 0}));
+      changes->Put(Key(Descriptor, key, 0), EncodeDescription({true, {op.length_, 1, op.mode_}, 1, 1, 0}));
       continue;
     }
-    auto d = ReadDescription(base.base_, key);
+    auto d = ReadDescription(meta, key);
     if (d.info_.version_ != op.version_) {
       throw MetadataError(MetadataErrorCode::Conflict, "object changed while its data was in flight");
     }
@@ -537,25 +538,25 @@ auto ObjectMappingAccess::Prepare(ObjectMappingStore &store, const ObjectMapping
         const auto &r = *op.reuse_;
         Require(op.extents_.size() == 1 && op.extents_[0].Offset() == r.offset_ && op.extents_[0].Size() == r.capacity_,
                 "overwrite target differs from its protected allocation");
-        Require(op.checksums_.size() == r.capacity_ / s.context_->unit_, "overwrite lacks complete unit checksums");
-        changes.Put(Key(Allocation, key, r.allocation_), std::nullopt);
-        changes.Put(Key(Allocation, key, first_allocation),
-                    Encode({r.offset_, r.capacity_, d.info_.version_, op.length_}));
-        changes.Put(Key(OwnedRange, key, r.offset_), Encode({r.capacity_, first_allocation}));
-        changes.Map(key, {op.offset_, op.length_, ObjectDataLocation{r.offset_, first_allocation}});
+        Require(op.checksums_.size() == r.capacity_ / context.unit_, "overwrite lacks complete unit checksums");
+        changes->Put(Key(Allocation, key, r.allocation_), std::nullopt);
+        changes->Put(Key(Allocation, key, first_allocation),
+                     Encode({r.offset_, r.capacity_, d.info_.version_, op.length_}));
+        changes->Put(Key(OwnedRange, key, r.offset_), Encode({r.capacity_, first_allocation}));
+        changes->Map(key, {op.offset_, op.length_, ObjectDataLocation{r.offset_, first_allocation}});
         for (size_t i = 0; i < op.checksums_.size(); ++i) {
           ByteWriter w;
           w.PutU64(first_allocation);
           w.PutU32(op.checksums_[i]);
-          changes.Put(Key(Checksum, key, r.offset_ / s.context_->unit_ + i), w.Take());
+          changes->Put(Key(Checksum, key, r.offset_ / context.unit_ + i), w.Take());
         }
         d.next_allocation_ = Advance(first_allocation);
         d.info_.size_ = std::max(d.info_.size_, End(op.offset_, op.length_));
       } else {
-        ReplaceChanges(base.base_, key, op.offset_, op.length_, op.extents_, *s.context_, d, changes, op.checksums_);
+        ReplaceChanges(meta, key, op.offset_, op.length_, op.extents_, context, d, *changes, op.checksums_);
       }
       if (op.deferred_) {
-        if (s.context_->format_ < 3 ||
+        if (context.format_ < 3 ||
             (!preflight && (payload_index >= payloads.size() || payloads[payload_index].size() != op.length_))) {
           throw std::invalid_argument("Deferred requires current object format and complete initialized body");
         }
@@ -563,10 +564,10 @@ auto ObjectMappingAccess::Prepare(ObjectMappingStore &store, const ObjectMapping
         auto allocation = first_allocation;
         for (const auto &range : op.extents_) {
           const auto take = std::min<uint64_t>(range.Size(), op.length_ - cursor);
-          changes.Put(Key(Deferred, key, allocation), Encode({range.Offset(), range.Size()}));
+          changes->Put(Key(Deferred, key, allocation), Encode({range.Offset(), range.Size()}));
           if (!preflight) {
             const auto &body = payloads[payload_index];
-            journal_payloads.push_back(
+            journal_payloads->push_back(
                 {{key.space_, key.number_, allocation}, Bytes(body.begin() + cursor, body.begin() + cursor + take)});
           }
           cursor += take;
@@ -574,25 +575,44 @@ auto ObjectMappingAccess::Prepare(ObjectMappingStore &store, const ObjectMapping
         }
       }
     } else if (op.operation_ == ObjectOperation::Unmap) {
-      Cut(base.base_, key, op.offset_, End(op.offset_, op.length_), d, changes, s.context_->unit_);
+      Cut(meta, key, op.offset_, End(op.offset_, op.length_), d, *changes, context.unit_);
     } else {
       const bool remove = op.operation_ == ObjectOperation::Remove;
       if (!remove && d.info_.mode_ == ObjectSizeMode::Fixed && op.length_ != d.info_.size_) {
         throw std::invalid_argument("fixed object cannot change length");
       }
       const auto size = remove ? 0 : op.length_;
-      Cut(base.base_, key, size, d.info_.size_, d, changes, s.context_->unit_);
+      Cut(meta, key, size, d.info_.size_, d, *changes, context.unit_);
       d.info_.size_ = size;
       d.alive_ = !remove;
     }
-    changes.Put(Key(Descriptor, key, 0), EncodeDescription(d));
+    changes->Put(Key(Descriptor, key, 0), EncodeDescription(d));
   }
   for (const auto &control : controls) {
-    if (!base.base_.Get(Key(Space, {control.owner_.space_, 0}, 0))) {
+    if (seen_controls != nullptr &&
+        !seen_controls->emplace(control.owner_.space_, control.owner_.number_, control.item_).second) {
+      throw std::invalid_argument("group commit contains conflicting control keys");
+    }
+    if (!meta.Get(Key(Space, {control.owner_.space_, 0}, 0))) {
       Fail(ObjectMappingErrorCode::NotFound, "control space does not exist");
     }
-    changes.Put(Key(object_mapping_detail::Control, control.owner_, control.item_), control.value_);
+    changes->Put(Key(object_mapping_detail::Control, control.owner_, control.item_), control.value_);
   }
+}
+}  // namespace
+
+auto ObjectMappingAccess::Prepare(ObjectMappingStore &store, const ObjectMappingSnapshot &base,
+                                  const std::vector<ObjectChange> &operations, DataReservation *reservation,
+                                  const std::vector<ObjectControlMutation> &controls,
+                                  const std::vector<std::vector<std::byte>> &payloads, bool preflight)
+    -> PreparedObjectChange {
+  auto &s = *store.impl_;
+  Active active(*s.context_);
+  s.Check(base);
+  Changes changes(s.context_->options_);
+  std::vector<MetadataPayloadMutation> journal_payloads;
+  AppendPrepared(*s.context_, base, base.base_, operations, reservation, controls, payloads, preflight, &changes,
+                 &journal_payloads);
   auto mutations = changes.Take();
   if (preflight) {
     for (const auto &op : operations) {
@@ -615,6 +635,35 @@ auto ObjectMappingAccess::Apply(ObjectMappingStore &store, const ObjectMappingSn
   auto &s = *store.impl_;
   return reservation ? s.allocator_.Commit(base.base_, *reservation, plan.mutations_, plan.payloads_)
                      : s.metadata_.Commit(base.base_, plan.mutations_, plan.payloads_);
+}
+auto ObjectMappingAccess::ApplyBatch(ObjectMappingStore &store, const ObjectMappingSnapshot &base,
+                                     const std::vector<ObjectApplyItem> &items) -> JournalResult {
+  if (items.empty()) {
+    throw std::invalid_argument("object apply batch must be nonempty");
+  }
+  if (items.size() == 1) {
+    const auto &item = items.front();
+    return Apply(store, base, *item.operations_, item.reservation_, *item.controls_, *item.payloads_);
+  }
+  auto &s = *store.impl_;
+  Active active(*s.context_);
+  s.Check(base);
+  Changes changes(s.context_->options_);
+  std::vector<MetadataPayloadMutation> journal_payloads;
+  std::vector<DataReservation *> reservations;
+  std::set<std::pair<uint64_t, uint64_t>> seen_objects;
+  std::set<std::tuple<uint64_t, uint64_t, uint64_t>> seen_controls;
+  reservations.reserve(items.size());
+  for (const auto &item : items) {
+    AppendPrepared(*s.context_, base, base.base_, *item.operations_, item.reservation_, *item.controls_,
+                   *item.payloads_, false, &changes, &journal_payloads, &seen_objects, &seen_controls);
+    if (item.reservation_ != nullptr) {
+      reservations.push_back(item.reservation_);
+    }
+  }
+  auto mutations = changes.Take();
+  return reservations.empty() ? s.metadata_.Commit(base.base_, mutations, journal_payloads)
+                              : s.allocator_.CommitBatch(base.base_, reservations, mutations, journal_payloads);
 }
 void ObjectMappingAccess::Preflight(ObjectMappingStore &store, const ObjectMappingSnapshot &base,
                                     const std::vector<ObjectChange> &operations, DataReservation *reservation,

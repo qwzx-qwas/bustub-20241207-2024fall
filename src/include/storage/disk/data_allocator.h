@@ -109,6 +109,9 @@ class DataAllocator {
       -> JournalResult;
   auto Commit(const MetadataSnapshot &base, DataReservation &reservation, const std::vector<MetadataMutation> &related,
               const std::vector<MetadataPayloadMutation> &payloads) -> JournalResult;
+  auto CommitBatch(const MetadataSnapshot &base, const std::vector<DataReservation *> &reservations,
+                   const std::vector<MetadataMutation> &related, const std::vector<MetadataPayloadMutation> &payloads)
+      -> JournalResult;
   auto Release(const MetadataSnapshot &base, const std::vector<StorageByteRange> &ranges,
                const std::vector<MetadataMutation> &related) -> JournalResult;
   /** Explicit isolation; never automatic diagnosis/healing after an IO error.

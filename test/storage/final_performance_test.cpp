@@ -4955,4 +4955,228 @@ TEST(FinalPerformanceTest, S10HotPageDeferredCollisionTriggersUrgentDrainAndReus
   EXPECT_EQ(actual.front(), 15U);
   EXPECT_EQ(actual.back(), 0x50U + 15U);
 }
+
+TEST(FinalPerformanceTest, CommitLoopGroupCommitSharesSingleJournalBatchForConcurrentWrites) {
+  DeviceFixture f;
+  auto options = f.config.deployment_.storage_;
+  const auto unit = options.objects_->allocator_.allocation_bytes_;
+  options.transactions_->deferred_max_bytes_ = unit;
+  options.transactions_->deferred_pending_tasks_ = 64;
+  options.transactions_->deferred_pending_bytes_ = 64 * unit;
+  constexpr size_t kObjects = 8;
+  std::vector<ObjectKey> keys;
+  std::vector<std::vector<uint8_t>> expected(kObjects, std::vector<uint8_t>(unit, 0));
+
+  {
+    BlockDevice device(options.device_path_, options.device_);
+    IOExecutor executor(device, options.io_);
+    BootstrapStore bootstrap(executor);
+    bootstrap.Create(f.config.layout_);
+    bootstrap.Open(options.identity_);
+    MetadataEngine metadata(bootstrap, options.journal_identity_, options.journal_, options.metadata_);
+    metadata.Create();
+    DataAllocator allocator(metadata, options.objects_->allocator_);
+    Durable(allocator.Create());
+    ObjectMappingStore mapping(allocator, options.objects_->mapping_);
+    Durable(mapping.Create());
+    ObjectReferenceManager refs(mapping, options.objects_->references_);
+    RegionManager regions(bootstrap);
+    ObjectIO io(regions, executor, allocator, mapping, refs, options.objects_->max_read_bytes_,
+                options.objects_->max_write_bytes_, options.io_, 0);
+    const auto space = mapping.CreateSpace(mapping.Read());
+    Durable(space.result_);
+    ASSERT_EQ(*space.space_, 1U);
+    for (size_t i = 0; i < kObjects; ++i) {
+      keys.push_back({1, 400 + i});
+      Durable(mapping.CreateObject(mapping.Read(), keys.back(), 0, ObjectSizeMode::Variable));
+    }
+
+    ObjectTransactionPipeline pipeline(io, mapping, refs, *options.transactions_, {});
+
+    // Hold CommitLoop on a control-only gate commit so all 8 mixed COW+Deferred writes
+    // arrive in commit_queue_ together and coalesce into a single Group Commit batch.
+    A5SyncGate gate;
+    ObjectTransaction blocker{{}, {{{1, 999}, 1, std::vector<std::byte>{std::byte{0xAA}}}}};
+    auto blocker_sub = pipeline.Submit(blocker);
+    ASSERT_EQ(blocker_sub.admission_, IOAdmission::Accepted);
+    ASSERT_TRUE(gate.Entered());
+
+    std::vector<ObjectTransactionTicket> tickets;
+    tickets.reserve(kObjects);
+    for (size_t i = 0; i < kObjects; ++i) {
+      std::vector<std::byte> body(unit, static_cast<std::byte>(0x20 + i));
+      body.front() = static_cast<std::byte>(i);
+      body.back() = static_cast<std::byte>(0xF0 - i);
+      std::memcpy(expected[i].data(), body.data(), unit);
+      ObjectMutation op{ObjectOperation::Write, keys[i], 0, ObjectSizeMode::Variable, std::move(body)};
+      op.common_only_ = (i % 2 == 0);  // Mix 4 Common/COW + 4 Deferred writes in the same group.
+      ObjectTransaction tx{{std::move(op)}, {}};
+      auto sub = pipeline.Submit(tx);
+      ASSERT_EQ(sub.admission_, IOAdmission::Accepted);
+      tickets.push_back(std::move(*sub.ticket_));
+    }
+    // Give Drive() a moment to finish Common Data writes and enqueue all 8 into commit_queue_.
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    gate.Release();
+
+    blocker_sub.ticket_->Wait();
+    Durable(blocker_sub.ticket_->Result());
+
+    std::set<uint64_t> journal_lsns;
+    for (size_t i = 0; i < kObjects; ++i) {
+      tickets[i].Wait();
+      const auto res = tickets[i].Result();
+      Durable(res);
+      EXPECT_EQ(tickets[i].Disposition(), ObjectTransactionDisposition::Durable);
+      journal_lsns.insert(res.begin_);
+    }
+    // Group Commit MUST have coalesced multiple transactions into the same Journal batch LSN.
+    EXPECT_LT(journal_lsns.size(), kObjects);
+    ASSERT_TRUE(AwaitRetirement([&] { return ObjectMappingAccess::PendingSummary(mapping.Read()).count_ == 0; }));
+    EXPECT_FALSE(pipeline.Error());
+    pipeline.Close();
+  }
+
+  // Reopen from disk and verify every COW and Deferred object persisted intact.
+  {
+    BlockDevice device(options.device_path_, options.device_);
+    IOExecutor executor(device, options.io_);
+    BootstrapStore bootstrap(executor);
+    bootstrap.Open(options.identity_);
+    MetadataEngine metadata(bootstrap, options.journal_identity_, options.journal_, options.metadata_);
+    metadata.Open();
+    DataAllocator allocator(metadata, options.objects_->allocator_);
+    allocator.Open();
+    ObjectMappingStore mapping(allocator, options.objects_->mapping_);
+    mapping.Open();
+    ObjectReferenceManager refs(mapping, options.objects_->references_);
+    RegionManager regions(bootstrap);
+    ObjectIO io(regions, executor, allocator, mapping, refs, options.objects_->max_read_bytes_,
+                options.objects_->max_write_bytes_, options.io_, 0);
+    const auto view = mapping.Read();
+    EXPECT_EQ(ObjectMappingAccess::PendingSummary(view).count_, 0U);
+    for (size_t i = 0; i < kObjects; ++i) {
+      auto read = io.Read(view, keys[i], 0, unit);
+      read.Wait();
+      std::vector<uint8_t> actual(unit, 0);
+      read.CopyTo(actual.data(), actual.size());
+      EXPECT_EQ(actual, expected[i]) << "object=" << i;
+    }
+  }
+}
+
+TEST(FinalPerformanceTest, CommitLoopGroupCommitPlanFullSplitAndSingleTxIsolation) {
+  DeviceFixture f;
+  auto options = f.config.deployment_.storage_;
+  const auto unit = options.objects_->allocator_.allocation_bytes_;
+  // Tight max_update_entries_ forces ApplyBatch to throw ObjectMappingPlanFull when
+  // 8 writes coalesce, verifying transparent binary-split fallback.
+  options.objects_->mapping_.max_update_entries_ = 16;
+  options.transactions_->deferred_max_bytes_ = unit;
+  options.transactions_->deferred_pending_tasks_ = 64;
+  options.transactions_->deferred_pending_bytes_ = 64 * unit;
+  constexpr size_t kObjects = 8;
+  std::vector<ObjectKey> keys;
+
+  BlockDevice device(options.device_path_, options.device_);
+  IOExecutor executor(device, options.io_);
+  BootstrapStore bootstrap(executor);
+  bootstrap.Create(f.config.layout_);
+  bootstrap.Open(options.identity_);
+  MetadataEngine metadata(bootstrap, options.journal_identity_, options.journal_, options.metadata_);
+  metadata.Create();
+  DataAllocator allocator(metadata, options.objects_->allocator_);
+  Durable(allocator.Create());
+  ObjectMappingStore mapping(allocator, options.objects_->mapping_);
+  Durable(mapping.Create());
+  ObjectReferenceManager refs(mapping, options.objects_->references_);
+  RegionManager regions(bootstrap);
+  ObjectIO io(regions, executor, allocator, mapping, refs, options.objects_->max_read_bytes_,
+              options.objects_->max_write_bytes_, options.io_, 0);
+  const auto space = mapping.CreateSpace(mapping.Read());
+  Durable(space.result_);
+  ASSERT_EQ(*space.space_, 1U);
+  for (size_t i = 0; i < kObjects; ++i) {
+    keys.push_back({1, 500 + i});
+    Durable(mapping.CreateObject(mapping.Read(), keys.back(), 0, ObjectSizeMode::Variable));
+  }
+
+  ObjectTransactionPipeline pipeline(io, mapping, refs, *options.transactions_, {});
+
+  // 1. Force 8 writes into the same CommitLoop batch under max_update_entries_=16 -> must split & succeed.
+  {
+    A5SyncGate gate;
+    ObjectTransaction blocker{{}, {{{1, 998}, 1, std::vector<std::byte>{std::byte{0x11}}}}};
+    auto blocker_sub = pipeline.Submit(blocker);
+    ASSERT_EQ(blocker_sub.admission_, IOAdmission::Accepted);
+    ASSERT_TRUE(gate.Entered());
+
+    std::vector<ObjectTransactionTicket> tickets;
+    for (size_t i = 0; i < kObjects; ++i) {
+      ObjectMutation op{ObjectOperation::Write, keys[i], 0, ObjectSizeMode::Variable,
+                        std::vector<std::byte>(unit, static_cast<std::byte>(0x60 + i))};
+      ObjectTransaction tx{{std::move(op)}, {}};
+      auto sub = pipeline.Submit(tx);
+      ASSERT_EQ(sub.admission_, IOAdmission::Accepted);
+      tickets.push_back(std::move(*sub.ticket_));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    gate.Release();
+    blocker_sub.ticket_->Wait();
+    Durable(blocker_sub.ticket_->Result());
+    for (size_t i = 0; i < kObjects; ++i) {
+      tickets[i].Wait();
+      Durable(tickets[i].Result());
+      EXPECT_EQ(tickets[i].Disposition(), ObjectTransactionDisposition::Durable);
+    }
+  }
+
+  // 2. Single-transaction isolation: queue 4 valid writes (keys[4..7]) + 1 duplicate Create
+  // on already-existing keys[0] in the SAME Group Commit batch. ApplyBatch throws
+  // ObjectMappingError::AlreadyExists; binary-split MUST still commit all 4 valid writes
+  // Durable and fail ONLY the duplicate Create without poisoning the pipeline.
+  {
+    A5SyncGate gate;
+    ObjectTransaction blocker{{}, {{{1, 997}, 1, std::vector<std::byte>{std::byte{0x22}}}}};
+    auto blocker_sub = pipeline.Submit(blocker);
+    ASSERT_EQ(blocker_sub.admission_, IOAdmission::Accepted);
+    ASSERT_TRUE(gate.Entered());
+
+    std::vector<ObjectTransactionTicket> valid_tickets;
+    for (size_t i = 4; i < 8; ++i) {
+      ObjectMutation op{ObjectOperation::Write, keys[i], 0, ObjectSizeMode::Variable,
+                        std::vector<std::byte>(unit, static_cast<std::byte>(0x90 + i))};
+      ObjectTransaction tx{{std::move(op)}, {}};
+      auto sub = pipeline.Submit(tx);
+      ASSERT_EQ(sub.admission_, IOAdmission::Accepted);
+      valid_tickets.push_back(std::move(*sub.ticket_));
+    }
+    ObjectMutation dup_create{ObjectOperation::Create, keys[0], 0, ObjectSizeMode::Variable, {}};
+    ObjectTransaction bad_tx{{std::move(dup_create)}, {}};
+    auto bad_sub = pipeline.Submit(bad_tx);
+    ASSERT_EQ(bad_sub.admission_, IOAdmission::Accepted);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    gate.Release();
+    blocker_sub.ticket_->Wait();
+    Durable(blocker_sub.ticket_->Result());
+
+    for (auto &t : valid_tickets) {
+      t.Wait();
+      Durable(t.Result());
+      EXPECT_EQ(t.Disposition(), ObjectTransactionDisposition::Durable);
+    }
+    bad_sub.ticket_->Wait();
+    EXPECT_EQ(bad_sub.ticket_->Disposition(), ObjectTransactionDisposition::Failed);
+    EXPECT_EQ(bad_sub.ticket_->Result().outcome_, JournalOutcome::NotCommitted);
+    ASSERT_TRUE(bad_sub.ticket_->Result().error_);
+    EXPECT_THAT([&] { std::rethrow_exception(bad_sub.ticket_->Result().error_); },
+                testing::Throws<ObjectMappingError>(
+                    testing::Property(&ObjectMappingError::Code, ObjectMappingErrorCode::AlreadyExists)));
+  }
+
+  ASSERT_TRUE(AwaitRetirement([&] { return ObjectMappingAccess::PendingSummary(mapping.Read()).count_ == 0; }));
+  EXPECT_FALSE(pipeline.Error());
+  pipeline.Close();
+}
 }  // namespace bustub

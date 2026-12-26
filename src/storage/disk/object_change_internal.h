@@ -46,6 +46,12 @@ struct PreparedObjectChange {
   std::vector<MetadataMutation> mutations_;
   std::vector<MetadataPayloadMutation> payloads_;
 };
+struct ObjectApplyItem {
+  const std::vector<ObjectChange> *operations_{nullptr};
+  DataReservation *reservation_{nullptr};
+  const std::vector<ObjectControlMutation> *controls_{nullptr};
+  const std::vector<std::vector<std::byte>> *payloads_{nullptr};
+};
 /** Private production bridge, not a public metadata/schema escape hatch. */
 struct ObjectMappingAccess {
   // One intact, unshared allocation only. Planning is not overwrite permission.
@@ -71,6 +77,8 @@ struct ObjectMappingAccess {
                     const std::vector<ObjectChange> &operations, DataReservation *reservation,
                     const std::vector<ObjectControlMutation> &controls,
                     const std::vector<std::vector<std::byte>> &payloads = {}) -> JournalResult;
+  static auto ApplyBatch(ObjectMappingStore &store, const ObjectMappingSnapshot &base,
+                         const std::vector<ObjectApplyItem> &items) -> JournalResult;
 
  private:
   static auto Prepare(ObjectMappingStore &store, const ObjectMappingSnapshot &base,

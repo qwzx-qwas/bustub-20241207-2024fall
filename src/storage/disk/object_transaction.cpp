@@ -7,6 +7,7 @@
 #include <array>
 #include <condition_variable>  // NOLINT(build/c++11)
 #include <cstring>
+#include <deque>
 #include <list>
 #include <mutex>  // NOLINT(build/c++11)
 #include <set>
@@ -178,7 +179,7 @@ struct ObjectTransactionPipeline::Impl {
     std::mutex mutex_;
     std::condition_variable changed_;
     std::list<std::shared_ptr<ObjectTransactionData>> pending_;
-    std::shared_ptr<ObjectTransactionData> commit_;
+    std::deque<std::shared_ptr<ObjectTransactionData>> commit_queue_;
     bool deferred_notified_{true};
     bool deferred_urgent_{true};
     bool store_requested_{false};
@@ -579,12 +580,10 @@ struct ObjectTransactionPipeline::Impl {
           }
           if (task.step_ == Step::Ready) {
             std::lock_guard<std::mutex> lock(state_->mutex_);
-            if (!state_->commit_) {
-              task.waiting_metadata_.store(false);
-              state_->commit_ = *it;  // Metadata role has accepted ownership.
-              task.step_ = Step::Committing;
-              state_->changed_.notify_all();
-            }
+            task.waiting_metadata_.store(false);
+            state_->commit_queue_.push_back(*it);  // Metadata role has accepted ownership.
+            task.step_ = Step::Committing;
+            state_->changed_.notify_all();
           }
         } catch (...) {
           const auto failure = std::current_exception();
@@ -634,158 +633,309 @@ struct ObjectTransactionPipeline::Impl {
       }
     }
   }
-  void CommitLoop() {
-    for (;;) {
-      std::shared_ptr<ObjectTransactionData> task;
-      {
-        std::unique_lock<std::mutex> lock(state_->mutex_);
-        state_->changed_.wait(lock, [&] { return state_->commit_ || state_->coordinator_done_; });
-        if (state_->coordinator_done_) {
-          return;
+  void FinishCommittedGroup(std::vector<std::shared_ptr<ObjectTransactionData>> &group, JournalResult result,
+                            ObjectTransactionDisposition disposition) {
+    bool notify_deferred = false;
+    if (disposition == ObjectTransactionDisposition::Durable) {
+      for (const auto &t : group) {
+        if (std::any_of(t->changes_.begin(), t->changes_.end(), [](const auto &c) { return c.deferred_; })) {
+          notify_deferred = true;
+          break;
         }
-        task = state_->commit_;
       }
-      if (task) {
-        ProgressWork progress(task->progress_);
-        JournalResult result{JournalOutcome::NotCommitted, 0, 0, nullptr};
-        ObjectTransactionDisposition disposition = ObjectTransactionDisposition::Failed;
+    }
+    bool urgent_deferred = false;
+    if (notify_deferred) {
+      const auto pending = ObjectMappingAccess::PendingSummary(mapping_.Read());
+      urgent_deferred = pending.count_ >= DeferredBatchTaskLimit() || pending.bytes_ >= DeferredBatchByteLimit();
+    }
+    // The allocator retains uncertainty internally. A successful reservation
+    // no longer needs its temporary ticket; result observers hold no IO slots.
+    for (auto &t : group) {
+      t->write_ = {};
+      t->Finish(result, disposition);
+    }
+    std::lock_guard<std::mutex> lock(state_->mutex_);
+    if (notify_deferred) {
+      state_->deferred_notified_ = true;
+      if (urgent_deferred) state_->deferred_urgent_ = true;
+    }
+    state_->notified_ = true;
+    state_->changed_.notify_all();
+  }
+  void CommitSingle(std::shared_ptr<ObjectTransactionData> task) {
+    ProgressWork progress(task->progress_);
+    JournalResult result{JournalOutcome::NotCommitted, 0, 0, nullptr};
+    ObjectTransactionDisposition disposition = ObjectTransactionDisposition::Failed;
+    try {
+      if (!task->write_.durable_) {
+        throw std::logic_error("metadata commit requires completed data dependencies");
+      }
+      const bool has_deferred =
+          std::any_of(task->changes_.begin(), task->changes_.end(), [](const auto &c) { return c.deferred_; });
+      size_t view_conflicts = 0;
+      for (;;) {
         try {
-          if (!task->write_.durable_) {
-            throw std::logic_error("metadata commit requires completed data dependencies");
-          }
-          const bool has_deferred = std::any_of(task->changes_.begin(), task->changes_.end(),
-                                                [](const auto &c) { return c.deferred_; });
-          size_t view_conflicts = 0;
-          for (;;) {
-            try {
-              const auto base = mapping_.Read();
-              if (has_deferred) {
-                const auto pending = ObjectMappingAccess::PendingSummary(base);
-                uint64_t bytes = pending.bytes_;
-                size_t count = pending.count_;
-                for (const auto &c : task->changes_)
-                  if (c.deferred_) {
-                    count += c.extents_.size();
-                    bytes += c.length_;
-                  }
-                if (count > options_.deferred_pending_tasks_ || bytes > options_.deferred_pending_bytes_) {
-                  WakeDeferredUrgent();
-                  disposition = ObjectTransactionDisposition::Yielded;
-                  throw MetadataError(MetadataErrorCode::ResourceUnavailable, "Deferred backlog admission exceeded");
-                }
+          const auto base = mapping_.Read();
+          if (has_deferred) {
+            const auto pending = ObjectMappingAccess::PendingSummary(base);
+            uint64_t bytes = pending.bytes_;
+            size_t count = pending.count_;
+            for (const auto &c : task->changes_)
+              if (c.deferred_) {
+                count += c.extents_.size();
+                bytes += c.length_;
               }
-              result = ObjectMappingAccess::Apply(mapping_, base, task->changes_,
-                                                  task->write_.reservation_ ? &*task->write_.reservation_ : nullptr,
-                                                  task->input_.controls_, task->payloads_);
-              disposition = result.outcome_ == JournalOutcome::Durable
-                                ? ObjectTransactionDisposition::Durable
-                                : (result.outcome_ == JournalOutcome::Indeterminate
-                                       ? ObjectTransactionDisposition::Indeterminate
-                                       : ObjectTransactionDisposition::Failed);
-              break;
-            } catch (const MetadataViewConflict &) {
-              // Rebuild mapping/allocation mutations, rechecking every object
-              // version. Never repeat data IO or retry an uncertain commit.
-              if (task->cancelled_.load()) {
-                disposition = ObjectTransactionDisposition::Yielded;
-                throw ObjectRetryCancelled();
-              }
-              std::unique_lock lock(state_->mutex_);
-              if (state_->error_) std::rethrow_exception(state_->error_);
-              if (!state_->accepting_) {
-                disposition = ObjectTransactionDisposition::Yielded;
-                throw MetadataError(MetadataErrorCode::NotReady, "object transaction closed before metadata admission");
-              }
-              if (++view_conflicts == 1) {
-                continue;
-              }
-              state_->changed_.wait_for(lock, options_.retry_interval_, [&] {
-                return state_->error_ || !state_->accepting_ || task->cancelled_.load();
-              });
-            } catch (const MetadataCommitBusy &) {
-              // The checkpoint/another holder has not admitted this metadata
-              // attempt. Retain the already durable Data dependency and retry
-              // only publication, never the data IO or an uncertain commit.
-              // A Store maintenance callback can be waiting for this commit;
-              // Close also stops periodic maintenance before draining it. Help
-              // the existing B writer make one bounded batch of progress here,
-              // without moving periodic GC/checkpoint into the commit role.
+            if (count > options_.deferred_pending_tasks_ || bytes > options_.deferred_pending_bytes_) {
               WakeDeferredUrgent();
-              struct MetadataWaitGuard {
-                std::atomic<bool> &flag_;
-                explicit MetadataWaitGuard(std::atomic<bool> &flag) : flag_(flag) { flag_.store(true); }
-                ~MetadataWaitGuard() { flag_.store(false); }
-              } wait_guard(task->waiting_metadata_);
-              if (task->cancelled_.load()) {
-                disposition = ObjectTransactionDisposition::Yielded;
-                throw ObjectRetryCancelled();
-              }
-              if (options_.metadata_writeback_pages_ != 0) {
-                try {
-                  ObjectMappingAccess::MaintainMetadata(mapping_, options_.metadata_writeback_pages_, false);
-                } catch (const MetadataCommitBusy &) {
-                  // An existing B writer/checkpoint still owns the gate.
-                } catch (...) {
-                  RecordError(std::current_exception());
-                  throw;
-                }
-              }
-              std::unique_lock lock(state_->mutex_);
-              if (state_->error_) std::rethrow_exception(state_->error_);
-              if (!state_->accepting_) {
-                disposition = ObjectTransactionDisposition::Yielded;
-                throw MetadataError(MetadataErrorCode::NotReady, "object transaction closed before metadata admission");
-              }
-              if (task->cancelled_.load()) {
-                disposition = ObjectTransactionDisposition::Yielded;
-                throw ObjectRetryCancelled();
-              }
-              state_->changed_.wait_for(lock, options_.retry_interval_, [&] {
-                return !state_->accepting_ || state_->error_ || task->cancelled_.load();
-              });
+              disposition = ObjectTransactionDisposition::Yielded;
+              throw MetadataError(MetadataErrorCode::ResourceUnavailable, "Deferred backlog admission exceeded");
             }
           }
+          result = ObjectMappingAccess::Apply(mapping_, base, task->changes_,
+                                              task->write_.reservation_ ? &*task->write_.reservation_ : nullptr,
+                                              task->input_.controls_, task->payloads_);
+          disposition = result.outcome_ == JournalOutcome::Durable
+                            ? ObjectTransactionDisposition::Durable
+                            : (result.outcome_ == JournalOutcome::Indeterminate
+                                   ? ObjectTransactionDisposition::Indeterminate
+                                   : ObjectTransactionDisposition::Failed);
+          break;
+        } catch (const MetadataViewConflict &) {
+          // Rebuild mapping/allocation mutations, rechecking every object
+          // version. Never repeat data IO or retry an uncertain commit.
+          if (task->cancelled_.load()) {
+            disposition = ObjectTransactionDisposition::Yielded;
+            throw ObjectRetryCancelled();
+          }
+          std::unique_lock lock(state_->mutex_);
+          if (state_->error_) std::rethrow_exception(state_->error_);
+          if (!state_->accepting_) {
+            disposition = ObjectTransactionDisposition::Yielded;
+            throw MetadataError(MetadataErrorCode::NotReady, "object transaction closed before metadata admission");
+          }
+          if (++view_conflicts == 1) {
+            continue;
+          }
+          state_->changed_.wait_for(lock, options_.retry_interval_, [&] {
+            return state_->error_ || !state_->accepting_ || task->cancelled_.load();
+          });
+        } catch (const MetadataCommitBusy &) {
+          WakeDeferredUrgent();
+          struct MetadataWaitGuard {
+            std::atomic<bool> &flag_;
+            explicit MetadataWaitGuard(std::atomic<bool> &flag) : flag_(flag) { flag_.store(true); }
+            ~MetadataWaitGuard() { flag_.store(false); }
+          } wait_guard(task->waiting_metadata_);
+          if (task->cancelled_.load()) {
+            disposition = ObjectTransactionDisposition::Yielded;
+            throw ObjectRetryCancelled();
+          }
+          if (options_.metadata_writeback_pages_ != 0) {
+            try {
+              ObjectMappingAccess::MaintainMetadata(mapping_, options_.metadata_writeback_pages_, false);
+            } catch (const MetadataCommitBusy &) {
+              // An existing B writer/checkpoint still owns the gate.
+            } catch (...) {
+              RecordError(std::current_exception());
+              throw;
+            }
+          }
+          std::unique_lock lock(state_->mutex_);
+          if (state_->error_) std::rethrow_exception(state_->error_);
+          if (!state_->accepting_) {
+            disposition = ObjectTransactionDisposition::Yielded;
+            throw MetadataError(MetadataErrorCode::NotReady, "object transaction closed before metadata admission");
+          }
+          if (task->cancelled_.load()) {
+            disposition = ObjectTransactionDisposition::Yielded;
+            throw ObjectRetryCancelled();
+          }
+          state_->changed_.wait_for(lock, options_.retry_interval_, [&] {
+            return !state_->accepting_ || state_->error_ || task->cancelled_.load();
+          });
+        }
+      }
+      if (result.outcome_ != JournalOutcome::Durable) {
+        RecordError(result.error_);
+      }
+    } catch (...) {
+      result.error_ = std::current_exception();
+      if (disposition != ObjectTransactionDisposition::Yielded) {
+        disposition = IsSpaceUnavailable(result.error_) ? ObjectTransactionDisposition::SpaceUnavailable
+                                                        : ObjectTransactionDisposition::Failed;
+      }
+      bool stopping = task->cancelled_.load();
+      if (!stopping) {
+        std::lock_guard<std::mutex> lock(state_->mutex_);
+        stopping = !state_->accepting_;
+      }
+      if (disposition == ObjectTransactionDisposition::Failed && ShouldLatchPipelineError(result.error_, stopping)) {
+        RecordError(result.error_);
+      }
+    }
+    std::vector<std::shared_ptr<ObjectTransactionData>> single{std::move(task)};
+    FinishCommittedGroup(single, std::move(result), disposition);
+  }
+  void CommitLoop() {
+    constexpr size_t kMaxCommitGroup = 16;
+    std::deque<std::shared_ptr<ObjectTransactionData>> pending_local;
+    for (;;) {
+      if (pending_local.empty()) {
+        std::unique_lock<std::mutex> lock(state_->mutex_);
+        state_->changed_.wait(lock, [&] { return !state_->commit_queue_.empty() || state_->coordinator_done_; });
+        if (state_->commit_queue_.empty() && state_->coordinator_done_) {
+          return;
+        }
+        const bool progress_class = state_->commit_queue_.front()->progress_;
+        while (!state_->commit_queue_.empty() && pending_local.size() < kMaxCommitGroup &&
+               state_->commit_queue_.front()->progress_ == progress_class) {
+          pending_local.push_back(std::move(state_->commit_queue_.front()));
+          state_->commit_queue_.pop_front();
+        }
+      }
+      if (pending_local.size() == 1) {
+        auto task = std::move(pending_local.front());
+        pending_local.pop_front();
+        CommitSingle(std::move(task));
+        continue;
+      }
+      // Group Commit: merge conflict-free Ready transactions of the same work
+      // class into one MetadataEngine::Commit + Journal fdatasync. Any
+      // pre-commit limit/conflict error splits the batch so one bad or
+      // oversized transaction never poisons its peers.
+      std::vector<std::shared_ptr<ObjectTransactionData>> group;
+      const bool progress_class = pending_local.front()->progress_;
+      while (!pending_local.empty() && group.size() < kMaxCommitGroup &&
+             pending_local.front()->progress_ == progress_class) {
+        group.push_back(std::move(pending_local.front()));
+        pending_local.pop_front();
+      }
+      auto push_back_tail = [&](size_t from) {
+        for (size_t i = group.size(); i > from; --i) {
+          pending_local.push_front(std::move(group[i - 1]));
+        }
+        group.resize(from);
+      };
+      ProgressWork progress(progress_class);
+      size_t view_conflicts = 0;
+      size_t commit_busy = 0;
+      while (group.size() > 1) {
+        if (std::any_of(group.begin(), group.end(), [](const auto &t) { return !t->write_.durable_; })) {
+          push_back_tail(group.size() / 2);
+          continue;
+        }
+        try {
+          const auto base = mapping_.Read();
+          const auto base_pending = ObjectMappingAccess::PendingSummary(base);
+          size_t count = base_pending.count_;
+          uint64_t bytes = base_pending.bytes_;
+          size_t admitted = 0;
+          for (; admitted < group.size(); ++admitted) {
+            size_t add_tasks = 0;
+            uint64_t add_bytes = 0;
+            for (const auto &c : group[admitted]->changes_) {
+              if (c.deferred_) {
+                add_tasks += c.extents_.size();
+                add_bytes += c.length_;
+              }
+            }
+            if (add_tasks != 0 &&
+                (count + add_tasks > options_.deferred_pending_tasks_ ||
+                 bytes > options_.deferred_pending_bytes_ ||
+                 add_bytes > options_.deferred_pending_bytes_ - bytes)) {
+              WakeDeferredUrgent();
+              break;
+            }
+            count += add_tasks;
+            bytes += add_bytes;
+          }
+          if (admitted == 0) {
+            push_back_tail(1);
+            break;
+          }
+          if (admitted < group.size()) {
+            push_back_tail(admitted);
+            if (group.size() == 1) break;
+          }
+          std::vector<ObjectApplyItem> items;
+          items.reserve(group.size());
+          for (auto &t : group) {
+            items.push_back({&t->changes_, t->write_.reservation_ ? &*t->write_.reservation_ : nullptr,
+                             &t->input_.controls_, &t->payloads_});
+          }
+          auto result = ObjectMappingAccess::ApplyBatch(mapping_, base, items);
+          const auto disposition = result.outcome_ == JournalOutcome::Durable
+                                       ? ObjectTransactionDisposition::Durable
+                                       : (result.outcome_ == JournalOutcome::Indeterminate
+                                              ? ObjectTransactionDisposition::Indeterminate
+                                              : ObjectTransactionDisposition::Failed);
           if (result.outcome_ != JournalOutcome::Durable) {
             RecordError(result.error_);
           }
+          FinishCommittedGroup(group, std::move(result), disposition);
+          group.clear();
+          break;
+        } catch (const MetadataViewConflict &) {
+          const bool any_cancelled =
+              std::any_of(group.begin(), group.end(), [](const auto &t) { return t->cancelled_.load(); });
+          if (any_cancelled) {
+            push_back_tail(group.size() / 2);
+            continue;
+          }
+          std::unique_lock lock(state_->mutex_);
+          if (state_->error_ || !state_->accepting_) {
+            push_back_tail(1);
+            break;
+          }
+          if (++view_conflicts == 1) {
+            continue;
+          }
+          state_->changed_.wait_for(lock, options_.retry_interval_, [&] {
+            return state_->error_ || !state_->accepting_ ||
+                   std::any_of(group.begin(), group.end(), [](const auto &t) { return t->cancelled_.load(); });
+          });
+        } catch (const MetadataCommitBusy &) {
+          WakeDeferredUrgent();
+          if (++commit_busy > 1) {
+            push_back_tail(group.size() / 2);
+            continue;
+          }
+          for (auto &t : group) t->waiting_metadata_.store(true);
+          struct ClearWaitGuard {
+            std::vector<std::shared_ptr<ObjectTransactionData>> &g_;
+            ~ClearWaitGuard() {
+              for (auto &t : g_) t->waiting_metadata_.store(false);
+            }
+          } clear_guard{group};
+          if (options_.metadata_writeback_pages_ != 0) {
+            try {
+              ObjectMappingAccess::MaintainMetadata(mapping_, options_.metadata_writeback_pages_, false);
+            } catch (const MetadataCommitBusy &) {
+            } catch (...) {
+              RecordError(std::current_exception());
+              push_back_tail(1);
+              break;
+            }
+          }
+          std::unique_lock lock(state_->mutex_);
+          if (state_->error_ || !state_->accepting_) {
+            push_back_tail(1);
+            break;
+          }
+          state_->changed_.wait_for(lock, options_.retry_interval_, [&] {
+            return !state_->accepting_ || state_->error_ ||
+                   std::any_of(group.begin(), group.end(), [](const auto &t) { return t->cancelled_.load(); });
+          });
         } catch (...) {
-          result.error_ = std::current_exception();
-          if (disposition != ObjectTransactionDisposition::Yielded) {
-            disposition = IsSpaceUnavailable(result.error_) ? ObjectTransactionDisposition::SpaceUnavailable
-                                                            : ObjectTransactionDisposition::Failed;
-          }
-          bool stopping = task->cancelled_.load();
-          if (!stopping) {
-            std::lock_guard<std::mutex> lock(state_->mutex_);
-            stopping = !state_->accepting_;
-          }
-          if (disposition == ObjectTransactionDisposition::Failed && ShouldLatchPipelineError(result.error_, stopping)) {
-            RecordError(result.error_);
-          }
+          // Pre-commit error (e.g., ObjectMappingPlanFull, single-object Conflict,
+          // allocator extent/byte limit, Journal batch size): split the group so
+          // valid peers still commit and only an offending task fails individually.
+          push_back_tail(group.size() / 2);
         }
-        const bool notify_deferred =
-            disposition == ObjectTransactionDisposition::Durable &&
-            std::any_of(task->changes_.begin(), task->changes_.end(), [](const auto &c) { return c.deferred_; });
-        bool urgent_deferred = false;
-        if (notify_deferred) {
-          const auto pending = ObjectMappingAccess::PendingSummary(mapping_.Read());
-          urgent_deferred =
-              pending.count_ >= DeferredBatchTaskLimit() || pending.bytes_ >= DeferredBatchByteLimit();
-        }
-        // The allocator retains uncertainty internally. A successful reservation
-        // no longer needs its temporary ticket; result observers hold no IO slots.
-        task->write_ = {};
-        task->Finish(std::move(result), disposition);
-        {
-          std::lock_guard<std::mutex> lock(state_->mutex_);
-          if (notify_deferred) {
-            state_->deferred_notified_ = true;
-            if (urgent_deferred) state_->deferred_urgent_ = true;
-          }
-          state_->commit_.reset();
-          state_->notified_ = true;
-          state_->changed_.notify_all();
-        }
+      }
+      if (group.size() == 1) {
+        CommitSingle(std::move(group.front()));
       }
     }
   }
@@ -1000,6 +1150,10 @@ struct ObjectTransactionPipeline::Impl {
     if (options_.deferred_pending_tasks_ == 0) return 16;
     return std::min<size_t>(16, std::max<size_t>(1, options_.deferred_pending_tasks_ / 4));
   }
+  auto DeferredDrainTaskLimit() const -> size_t {
+    if (options_.deferred_pending_tasks_ == 0) return 32;
+    return std::min<size_t>(32, std::max<size_t>(1, options_.deferred_pending_tasks_ / 4));
+  }
   auto DeferredBatchByteLimit() const -> uint64_t {
     if (options_.deferred_pending_bytes_ == 0) return 256 * 1024;
     return std::min<uint64_t>(256 * 1024, std::max<uint64_t>(unit_, options_.deferred_pending_bytes_ / 4));
@@ -1013,6 +1167,7 @@ struct ObjectTransactionPipeline::Impl {
   void DeferredLoop() {
     ProgressWork progress(true);
     const auto batch_tasks = DeferredBatchTaskLimit();
+    const auto drain_tasks = DeferredDrainTaskLimit();
     const auto batch_bytes = DeferredBatchByteLimit();
     constexpr auto kDeferredLinger = std::chrono::milliseconds(20);
     for (;;) {
@@ -1050,7 +1205,7 @@ struct ObjectTransactionPipeline::Impl {
             std::lock_guard<std::mutex> lock(state_->mutex_);
             state_->deferred_urgent_ = false;
           }
-          auto tasks = ObjectMappingAccess::Pending(mapping_.Read(), batch_tasks);
+          auto tasks = ObjectMappingAccess::Pending(mapping_.Read(), drain_tasks);
           if (tasks.empty()) break;
           const auto io_budget = io_.DeferredBatchBudget();
           std::vector<DeferredTarget> batch;

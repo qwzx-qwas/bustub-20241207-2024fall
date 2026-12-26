@@ -410,8 +410,8 @@ struct DataAllocator::Impl {
 
   auto Change(const MetadataSnapshot &base, const std::vector<StorageByteRange> &ranges,
               const std::vector<MetadataMutation> &related, uint64_t owner, bool set,
-              AllocationReservationState *reservation, const std::vector<MetadataPayloadMutation> &payloads = {})
-      -> JournalResult {
+              const std::vector<AllocationReservationState *> &reservations,
+              const std::vector<MetadataPayloadMutation> &payloads = {}) -> JournalResult {
     std::lock_guard<std::mutex> commit(commit_mutex_);
     auto &c = *context_;
     c.Validate(ranges);
@@ -424,12 +424,14 @@ struct DataAllocator::Impl {
     {
       std::lock_guard<std::mutex> lock(c.mutex_);
       c.Ready();
-      if (reservation != nullptr &&
-          (reservation->context_ != context_ || reservation->phase_ != AllocationReservationState::Phase::Pending)) {
-        throw std::invalid_argument("reservation is foreign or no longer pending");
+      for (const auto *reservation : reservations) {
+        if (reservation == nullptr || reservation->context_ != context_ ||
+            reservation->phase_ != AllocationReservationState::Phase::Pending) {
+          throw std::invalid_argument("reservation is foreign or no longer pending");
+        }
       }
       c.EachWord(ranges, [&](uint64_t i, uint64_t mask) {
-        if (reservation != nullptr) {
+        if (!reservations.empty()) {
           if ((c.reserved_[i] & mask) != mask || ((c.committed_[i] | c.quarantine_[i]) & mask) != 0) {
             throw std::logic_error("reservation no longer covers free Data space");
           }
@@ -472,15 +474,17 @@ struct DataAllocator::Impl {
     std::lock_guard<std::mutex> lock(c.mutex_);
     if (result.outcome_ != JournalOutcome::Durable) {
       c.ready_ = false;
-      if (reservation != nullptr) {
+      for (auto *reservation : reservations) {
         reservation->phase_ = AllocationReservationState::Phase::Unknown;
       }
       return result;
     }
     c.Change(owner == COMMITTED ? &c.committed_ : &c.quarantine_, ranges, set);
-    if (reservation != nullptr) {
+    if (!reservations.empty()) {
       c.Change(&c.reserved_, ranges, false);
-      reservation->phase_ = AllocationReservationState::Phase::Committed;
+      for (auto *reservation : reservations) {
+        reservation->phase_ = AllocationReservationState::Phase::Committed;
+      }
     }
     return result;
   }
@@ -521,20 +525,44 @@ void DataAllocator::CheckCommit(const DataReservation &reservation,
 }
 auto DataAllocator::Commit(const MetadataSnapshot &base, DataReservation &reservation,
                            const std::vector<MetadataMutation> &related) -> JournalResult {
-  return impl_->Change(base, reservation.Extents(), related, COMMITTED, true, reservation.state_.get());
+  return impl_->Change(base, reservation.Extents(), related, COMMITTED, true, {reservation.state_.get()});
 }
 auto DataAllocator::Commit(const MetadataSnapshot &base, DataReservation &reservation,
                            const std::vector<MetadataMutation> &related,
                            const std::vector<MetadataPayloadMutation> &payloads) -> JournalResult {
-  return impl_->Change(base, reservation.Extents(), related, COMMITTED, true, reservation.state_.get(), payloads);
+  return impl_->Change(base, reservation.Extents(), related, COMMITTED, true, {reservation.state_.get()}, payloads);
+}
+auto DataAllocator::CommitBatch(const MetadataSnapshot &base, const std::vector<DataReservation *> &reservations,
+                                const std::vector<MetadataMutation> &related,
+                                const std::vector<MetadataPayloadMutation> &payloads) -> JournalResult {
+  if (reservations.empty()) {
+    return impl_->metadata_.Commit(base, related, payloads);
+  }
+  if (reservations.size() == 1) {
+    if (reservations.front() == nullptr) throw std::invalid_argument("null reservation in allocator commit batch");
+    return Commit(base, *reservations.front(), related, payloads);
+  }
+  std::vector<StorageByteRange> all_ranges;
+  std::vector<AllocationReservationState *> states;
+  std::set<AllocationReservationState *> seen;
+  states.reserve(reservations.size());
+  for (auto *reservation : reservations) {
+    if (reservation == nullptr || !seen.insert(reservation->state_.get()).second) {
+      throw std::invalid_argument("invalid or duplicate reservation in allocator commit batch");
+    }
+    states.push_back(reservation->state_.get());
+    const auto &extents = reservation->Extents();
+    all_ranges.insert(all_ranges.end(), extents.begin(), extents.end());
+  }
+  return impl_->Change(base, all_ranges, related, COMMITTED, true, states, payloads);
 }
 auto DataAllocator::Release(const MetadataSnapshot &base, const std::vector<StorageByteRange> &ranges,
                             const std::vector<MetadataMutation> &related) -> JournalResult {
-  return impl_->Change(base, ranges, related, COMMITTED, false, nullptr);
+  return impl_->Change(base, ranges, related, COMMITTED, false, {});
 }
 auto DataAllocator::SetQuarantine(const MetadataSnapshot &base, const std::vector<StorageByteRange> &ranges,
                                   bool isolated) -> JournalResult {
-  return impl_->Change(base, ranges, {}, QUARANTINE, isolated, nullptr);
+  return impl_->Change(base, ranges, {}, QUARANTINE, isolated, {});
 }
 auto DataAllocator::Usage() const -> DataAllocationUsage {
   auto &c = *impl_->context_;
